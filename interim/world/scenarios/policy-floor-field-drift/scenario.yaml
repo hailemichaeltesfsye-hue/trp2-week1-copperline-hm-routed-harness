@@ -1,4 +1,4 @@
-version: 1.0.3
+version: 1.0.4
 world:
   id: software/copperline-hm
   version: 1.5.0
@@ -80,7 +80,7 @@ personas:
     - daily spend tracking
     - exec reporting
     saw:
-    - at: "09:12"
+    - at: "10:12"
       what: The routed runs dashboard dropped roughly 50% below normal since 09:00
         even though runner volume looks steady.
     knows:
