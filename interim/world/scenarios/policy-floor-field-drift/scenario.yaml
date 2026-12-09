@@ -12,6 +12,15 @@ ai_modes:
 split: dev
 licence: proprietary
 beats:
+- id: b-publish
+  at:
+    t_virtual_ms: 0
+  effect:
+    type: dashboard.publish
+    params:
+      component_id: spend-dashboard
+      by: dawit
+      note: Update spend-dashboard routed tier query
 - id: b-page
   at:
     t_virtual_ms: 900000
@@ -172,9 +181,17 @@ evidence:
   available_from:
     t_virtual_ms: 0
   generator:
-    name: component.observations
+    name: static.table
     params:
-      component_id: task-runner
+      cols:
+      - hour
+      - runs
+      - failed
+      rows:
+      - ["09:00", "180", "0"]
+      - ["09:05", "182", "0"]
+      - ["09:10", "181", "0"]
+      note: Task runner volume remained steady while the dashboard dropped.
 - id: ev-recent-ops-decoy
   component_id: runs-table
   kind: audit_row
