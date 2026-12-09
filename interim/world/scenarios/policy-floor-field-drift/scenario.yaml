@@ -1,9 +1,9 @@
-version: 1.0.2
+version: 1.0.3
 world:
   id: software/copperline-hm
   version: 1.5.0
 clock_origin: '2026-12-08T09:00:00Z'
-duration_virtual_ms: 2700000
+duration_virtual_ms: 6300000
 seed_policy:
   fixed: 101
 ai_modes:
@@ -23,7 +23,7 @@ beats:
       note: Update spend-dashboard routed tier query
 - id: b-page
   at:
-    t_virtual_ms: 900000
+    t_virtual_ms: 4500000
   effect:
     type: solver.page
     params: {}
@@ -34,13 +34,13 @@ brief:
   template_version: 1.0.0
   fields:
     on_call_for: Copperline model routing and FinOps reporting stack
-    now: "09:15"
-    deadline: "09:45"
+    now: "10:15"
+    deadline: "10:45"
     nothing_paged: true
     reporter: selam
     team: FinOps
     channel: finops-alerts
-    when: "09:12"
+    when: "10:12"
     saw: The routed runs dashboard dropped roughly 50% below normal since 09:00 even
       though runner volume looks steady.
     impact: Leadership review at noon will misread platform throughput and model tier
@@ -189,8 +189,8 @@ evidence:
       - failed
       rows:
       - ["09:00", "180", "0"]
-      - ["09:05", "182", "0"]
-      - ["09:10", "181", "0"]
+      - ["09:30", "182", "0"]
+      - ["10:00", "181", "0"]
       note: Task runner volume remained steady while the dashboard dropped.
 - id: ev-recent-ops-decoy
   component_id: runs-table
