@@ -1,0 +1,772 @@
+import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { computeTurnCostUsd, estimateSwitchCost, tierRank } from "./cache-estimator.ts";
+import { createRoutingEngine, detectFloorLock, maxTier, type RoutingEngine } from "./engines.ts";
+import { loadPolicy } from "./policy-loader.ts";
+import type {
+  CostReceipt,
+  EngineName,
+  PolicyConfig,
+  SignalEvent,
+  ThinkingLevel,
+  TierName,
+  TurnCostRecord,
+  UsageSnapshot,
+} from "./types.ts";
+
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const FAILURE_OUTPUT_RE =
+  /\b(FAILED|AssertionError|Traceback \(most recent call last\)|SyntaxError|ReferenceError|TypeError|ENOENT|exit code [1-9]\d*)\b/;
+const RATE_LIMIT_RE = /\b(429|rate[ _-]?limit|too many requests|quota|overloaded|503|529)\b/i;
+const MODEL_404_RE = /\b(404|model_not_found|does not exist|not found|retired)\b/i;
+
+function resolveTraceDir(cwd: string, policy: PolicyConfig): string {
+  const raw = process.env.ROUTED_PI_TRACE_DIR || policy.traceDir || "traces";
+  return isAbsolute(raw) ? raw : join(cwd, raw);
+}
+
+function modelKey(provider: string, modelId: string): string {
+  return `${provider}/${modelId}`;
+}
+
+function parseUsage(raw: unknown): UsageSnapshot {
+  const u = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const cost = (u.cost && typeof u.cost === "object" ? u.cost : {}) as Record<string, unknown>;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  return {
+    input: num(u.input),
+    output: num(u.output),
+    cacheRead: num(u.cacheRead),
+    cacheWrite: num(u.cacheWrite),
+    reasoning: num(u.reasoning),
+    totalTokens: num(u.totalTokens),
+    costTotalUsd: num(cost.total),
+  };
+}
+
+function inferTierForModel(policy: PolicyConfig, provider?: string, id?: string): TierName {
+  if (!provider || !id) return "standard";
+  for (const tier of ["economy", "standard", "premium"] as TierName[]) {
+    const cfg = policy.tiers[tier];
+    if (cfg.provider === provider && cfg.model === id) return tier;
+  }
+  if (/gpt-oss|mini|nano|8b|7b|haiku/i.test(id)) return "economy";
+  if (/pro|opus|sonnet|flash(?!-lite)/i.test(id)) return "premium";
+  return "standard";
+}
+
+function clampThinking(model: Model<Api>, level: ThinkingLevel): ThinkingLevel {
+  return model.reasoning ? level : "off";
+}
+
+export default function routedHarnessExtension(pi: ExtensionAPI) {
+  pi.registerFlag("route-engine", {
+    description: "Routing engine to use (heuristic | small-llm)",
+    type: "string",
+  });
+  pi.registerFlag("route-policy", {
+    description: "Path to routing-policy.yaml",
+    type: "string",
+  });
+
+  let policy: PolicyConfig = loadPolicy(process.cwd()).policy;
+  let policySource = "builtin-defaults";
+  let engine: RoutingEngine = createRoutingEngine(policy.engine);
+  let sessionId = randomUUID();
+  let traceFile = "";
+
+  let currentTier: TierName = "standard";
+  let floorLock: TierName | null = null;
+  let pinnedTarget: string | null = null;
+  let disabled = false;
+
+  let consecutiveErrors = 0;
+  let cleanReadStreak = 0;
+  let lastToolNames: string[] = [];
+  let lastToolErrors = 0;
+  let pendingSignals: SignalEvent[] = [];
+  let lastUsage: UsageSnapshot | null = null;
+  let contextTokensEstimate = 0;
+
+  let switchesExecuted = 0;
+  let downgradesVetoedByCache = 0;
+  let signalsTriggered = 0;
+  let compactionsHandled = 0;
+  let receiptEmittedForRun = false;
+
+  const cooldowns: Record<string, number> = {};
+  const turnCosts: TurnCostRecord[] = [];
+
+  function writeTrace(cwd: string, hook: string, payload: Record<string, unknown>) {
+    try {
+      const dir = resolveTraceDir(cwd, policy);
+      mkdirSync(dir, { recursive: true });
+      if (!traceFile) {
+        traceFile = join(dir, `${sessionId}.jsonl`);
+      }
+      const line = JSON.stringify({
+        ts: new Date().toISOString(),
+        sessionId,
+        hook,
+        ...payload,
+      });
+      appendFileSync(traceFile, `${line}\n`, "utf8");
+    } catch {
+      // Never abort an agent turn on trace I/O issues.
+    }
+  }
+
+  function refreshPolicy(cwd: string) {
+    const flagPolicy = pi.getFlag("route-policy");
+    const explicit = typeof flagPolicy === "string" && flagPolicy ? flagPolicy : undefined;
+    const loaded = loadPolicy(cwd, explicit);
+    policy = loaded.policy;
+    policySource = loaded.sourcePath;
+    const flagEngine = pi.getFlag("route-engine");
+    const requestedEngine =
+      flagEngine === "heuristic" || flagEngine === "small-llm" ? flagEngine : policy.engine;
+    engine = createRoutingEngine(requestedEngine);
+    traceFile = join(resolveTraceDir(cwd, policy), `${sessionId}.jsonl`);
+  }
+
+  function isInCooldown(key: string): boolean {
+    const until = cooldowns[key];
+    if (!until) return false;
+    if (Date.now() >= until) {
+      delete cooldowns[key];
+      return false;
+    }
+    return true;
+  }
+
+  function findAvailableModel(
+    tier: TierName,
+    ctx: ExtensionContext,
+  ): { model: Model<Api>; resolvedTier: TierName; candidateKey: string } | null {
+    const cfg = policy.tiers[tier];
+    const candidates = [modelKey(cfg.provider, cfg.model), ...cfg.fallbacks];
+    for (const candidate of candidates) {
+      if (isInCooldown(candidate)) continue;
+      const slash = candidate.indexOf("/");
+      if (slash <= 0) continue;
+      const prov = candidate.slice(0, slash);
+      const mid = candidate.slice(slash + 1);
+      const found = ctx.modelRegistry.find(prov, mid);
+      if (found) {
+        return {
+          model: found,
+          resolvedTier: inferTierForModel(policy, found.provider, found.id),
+          candidateKey: candidate,
+        };
+      }
+    }
+    // Last-resort: ignore cooldowns if all candidates were cooled down.
+    const primary = ctx.modelRegistry.find(cfg.provider, cfg.model);
+    if (primary) {
+      return {
+        model: primary,
+        resolvedTier: tier,
+        candidateKey: modelKey(primary.provider, primary.id),
+      };
+    }
+    return null;
+  }
+
+  async function applyTierSwitch(
+    targetTier: TierName,
+    reason: string,
+    ctx: ExtensionContext,
+  ): Promise<boolean> {
+    const resolved = findAvailableModel(targetTier, ctx);
+    if (!resolved) {
+      writeTrace(ctx.cwd, "model_switch_skipped", {
+        reason: "no_model_available",
+        targetTier,
+        why: reason,
+      });
+      return false;
+    }
+
+    const activeKey = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : null;
+    const nextKey = modelKey(resolved.model.provider, resolved.model.id);
+    const desiredThinking = clampThinking(
+      resolved.model,
+      policy.tiers[resolved.resolvedTier].thinkingLevel,
+    );
+
+    if (activeKey === nextKey) {
+      currentTier = resolved.resolvedTier;
+      if (pi.getThinkingLevel() !== desiredThinking) {
+        pi.setThinkingLevel(desiredThinking);
+      }
+      return false;
+    }
+
+    const ok = await pi.setModel(resolved.model);
+    if (ok) {
+      pi.setThinkingLevel(desiredThinking);
+      currentTier = resolved.resolvedTier;
+      switchesExecuted += 1;
+      writeTrace(ctx.cwd, "model_switch", {
+        from: activeKey,
+        to: nextKey,
+        tier: resolved.resolvedTier,
+        thinkingLevel: desiredThinking,
+        reason,
+      });
+      return true;
+    }
+
+    writeTrace(ctx.cwd, "model_switch_failed", {
+      from: activeKey,
+      to: nextKey,
+      tier: resolved.resolvedTier,
+      reason,
+    });
+    return false;
+  }
+
+  function buildReceipt(): CostReceipt {
+    const byTier: CostReceipt["byTier"] = {
+      economy: { turns: 0, actualCostUsd: 0, configACostUsd: 0 },
+      standard: { turns: 0, actualCostUsd: 0, configACostUsd: 0 },
+      premium: { turns: 0, actualCostUsd: 0, configACostUsd: 0 },
+    };
+    let actualCostUsd = 0;
+    let configACostUsd = 0;
+    for (const r of turnCosts) {
+      actualCostUsd += r.actualCostUsd;
+      configACostUsd += r.configACostUsd;
+      byTier[r.tier].turns += 1;
+      byTier[r.tier].actualCostUsd += r.actualCostUsd;
+      byTier[r.tier].configACostUsd += r.configACostUsd;
+    }
+    const savingsUsd = configACostUsd - actualCostUsd;
+    const savingsPct = configACostUsd > 0 ? (savingsUsd / configACostUsd) * 100 : 0;
+    return {
+      sessionId,
+      engine: engine.name,
+      turns: turnCosts.length,
+      actualCostUsd: Number(actualCostUsd.toFixed(8)),
+      configACostUsd: Number(configACostUsd.toFixed(8)),
+      savingsUsd: Number(savingsUsd.toFixed(8)),
+      savingsPct: Number(savingsPct.toFixed(2)),
+      switchesExecuted,
+      downgradesVetoedByCache,
+      signalsTriggered,
+      compactionsHandled,
+      floorLock,
+      pinnedTarget,
+      disabled,
+      byTier,
+    };
+  }
+
+  function formatReceiptText(r: CostReceipt): string {
+    return [
+      `[RoutedPi Receipt] session=${r.sessionId} engine=${r.engine} turns=${r.turns}`,
+      `Actual=$${r.actualCostUsd.toFixed(6)} | ConfigA(${policy.baselineConfigA.provider}/${policy.baselineConfigA.model})=$${r.configACostUsd.toFixed(6)} | Savings=$${r.savingsUsd.toFixed(6)} (${r.savingsPct.toFixed(1)}%)`,
+      `Switches=${r.switchesExecuted} CacheVetoes=${r.downgradesVetoedByCache} Signals=${r.signalsTriggered} Compactions=${r.compactionsHandled} Floor=${r.floorLock ?? "none"} Pin=${r.pinnedTarget ?? "off"} Disabled=${r.disabled}`,
+    ].join("\n");
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    sessionId = ctx.sessionManager?.getSessionId?.() || randomUUID();
+    refreshPolicy(ctx.cwd);
+    if (ctx.model) {
+      currentTier = inferTierForModel(policy, ctx.model.provider, ctx.model.id);
+    }
+    writeTrace(ctx.cwd, "session_start", {
+      policySource,
+      policyVersion: policy.version,
+      engine: engine.name,
+      initialModel: ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : null,
+      initialTier: currentTier,
+    });
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    refreshPolicy(ctx.cwd);
+    receiptEmittedForRun = false;
+    lastToolNames = [];
+    lastToolErrors = 0;
+    pendingSignals = [];
+
+    if (disabled || pinnedTarget) {
+      writeTrace(ctx.cwd, "route_decision", {
+        phase: "level1_intake",
+        skipped: true,
+        reason: disabled ? "routing_disabled" : `pinned:${pinnedTarget}`,
+      });
+      return;
+    }
+
+    const detectedFloor = detectFloorLock(event.prompt || "", policy);
+    if (detectedFloor) {
+      floorLock = floorLock ? maxTier(floorLock, detectedFloor) : detectedFloor;
+    }
+
+    const proposal = await engine.decide(
+      {
+        phase: "level1_intake",
+        turnIndex: 0,
+        promptText: event.prompt || "",
+        currentTier,
+        floorLock,
+        lastToolNames: [],
+        lastToolErrors: 0,
+        consecutiveErrors,
+        cleanReadStreak,
+        lastUsage,
+        contextTokensEstimate,
+        signals: [],
+        cooldowns,
+      },
+      policy,
+      ctx,
+    );
+
+    const boundedTier = floorLock ? maxTier(proposal.tier, floorLock) : proposal.tier;
+    writeTrace(ctx.cwd, "route_decision", {
+      phase: "level1_intake",
+      engine: proposal.engine,
+      proposedTier: proposal.tier,
+      boundedTier,
+      floorLock,
+      confidence: proposal.confidence,
+      reason: proposal.reason,
+    });
+
+    await applyTierSwitch(boundedTier, proposal.reason, ctx);
+  });
+
+  pi.on("before_provider_request", (event, ctx) => {
+    const payload = event.payload as Record<string, unknown> | undefined;
+    const serialized = JSON.stringify(payload ?? {});
+    const thinkingMarkers =
+      (serialized.match(/"thinking"|thoughtSignature|"thought"/g) || []).length;
+    contextTokensEstimate = Math.max(contextTokensEstimate, Math.round(serialized.length / 4));
+    writeTrace(ctx.cwd, "before_provider_request", {
+      ctxModel: ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : null,
+      payloadModel: payload?.model ?? null,
+      payloadChars: serialized.length,
+      thinkingMarkers,
+      thinkingLevel: pi.getThinkingLevel(),
+    });
+  });
+
+  pi.on("after_provider_response", async (event, ctx) => {
+    if (event.status >= 400) {
+      const key = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : "unknown";
+      if ([404, 429, 503, 529].includes(event.status)) {
+        cooldowns[key] = Date.now() + policy.signals.rateLimitCooldownMs;
+        const sig: SignalEvent = {
+          name: `http_${event.status}`,
+          kind: "failover",
+          detail: `Provider returned HTTP ${event.status} on ${key}`,
+        };
+        pendingSignals.push(sig);
+        signalsTriggered += 1;
+        writeTrace(ctx.cwd, "signal_triggered", { ...sig, model: key });
+      }
+    }
+  });
+
+  pi.on("tool_execution_end", async (event, ctx) => {
+    lastToolNames.push(event.toolName);
+    const resultText = JSON.stringify(event.result ?? "");
+    const failed = event.isError || FAILURE_OUTPUT_RE.test(resultText);
+    if (failed) {
+      lastToolErrors += 1;
+      consecutiveErrors += 1;
+      cleanReadStreak = 0;
+      if (consecutiveErrors >= policy.signals.consecutiveFailuresToEscalate) {
+        const sig: SignalEvent = {
+          name: "consecutive_tool_failures",
+          kind: "escalate",
+          detail: `${consecutiveErrors} consecutive tool/test errors (latest=${event.toolName})`,
+        };
+        pendingSignals.push(sig);
+        signalsTriggered += 1;
+        writeTrace(ctx.cwd, "signal_triggered", sig);
+      }
+    } else {
+      consecutiveErrors = 0;
+      if (READ_ONLY_TOOLS.has(event.toolName)) {
+        cleanReadStreak += 1;
+      } else {
+        cleanReadStreak = 0;
+      }
+    }
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    const msg = (event.message ?? {}) as Record<string, unknown>;
+    const provider =
+      typeof msg.provider === "string"
+        ? msg.provider
+        : ctx.model?.provider || policy.tiers[currentTier].provider;
+    const model =
+      typeof msg.model === "string"
+        ? msg.model
+        : ctx.model?.id || policy.tiers[currentTier].model;
+    const tierForTurn = inferTierForModel(policy, provider, model);
+    const usage = parseUsage(msg.usage);
+    lastUsage = usage;
+
+    const actualCostUsd =
+      usage.costTotalUsd > 0
+        ? usage.costTotalUsd
+        : computeTurnCostUsd(policy.tiers[tierForTurn], usage);
+    const configACostUsd = computeTurnCostUsd(policy.baselineConfigA, usage);
+
+    const record: TurnCostRecord = {
+      turnIndex: event.turnIndex,
+      tier: tierForTurn,
+      provider,
+      model,
+      usage,
+      actualCostUsd,
+      configACostUsd,
+      savingsUsd: configACostUsd - actualCostUsd,
+    };
+    turnCosts.push(record);
+    writeTrace(ctx.cwd, "turn_end", { ...record });
+
+    // Signal check on provider error stopReason.
+    const errMsg = typeof msg.errorMessage === "string" ? msg.errorMessage : "";
+    if (msg.stopReason === "error" && errMsg) {
+      if (RATE_LIMIT_RE.test(errMsg) || MODEL_404_RE.test(errMsg)) {
+        const key = modelKey(provider, model);
+        cooldowns[key] = Date.now() + policy.signals.rateLimitCooldownMs;
+        const sig: SignalEvent = {
+          name: MODEL_404_RE.test(errMsg) ? "model_404" : "rate_limit_429",
+          kind: "failover",
+          detail: `${key}: ${errMsg.slice(0, 160)}`,
+        };
+        pendingSignals.push(sig);
+        signalsTriggered += 1;
+        writeTrace(ctx.cwd, "signal_triggered", sig);
+      }
+    }
+
+    // Context pressure signal.
+    const activeWindow = ctx.model?.contextWindow || policy.tiers[tierForTurn].contextWindow;
+    const totalCtx = usage.input + usage.cacheRead || contextTokensEstimate;
+    if (activeWindow > 0 && totalCtx >= activeWindow * policy.signals.contextPressureRatio) {
+      if (tierRank(currentTier) < tierRank("premium")) {
+        const sig: SignalEvent = {
+          name: "context_pressure",
+          kind: "pressure",
+          detail: `tokens=${totalCtx} >= ${Math.round(activeWindow * policy.signals.contextPressureRatio)}`,
+        };
+        pendingSignals.push(sig);
+        signalsTriggered += 1;
+        writeTrace(ctx.cwd, "signal_triggered", sig);
+      }
+    }
+
+    if (disabled || pinnedTarget) {
+      lastToolNames = [];
+      lastToolErrors = 0;
+      pendingSignals = [];
+      return;
+    }
+
+    const proposal = await engine.decide(
+      {
+        phase: "level2_turn",
+        turnIndex: event.turnIndex,
+        promptText: "",
+        currentTier,
+        floorLock,
+        lastToolNames: [...lastToolNames],
+        lastToolErrors,
+        consecutiveErrors,
+        cleanReadStreak,
+        lastUsage,
+        contextTokensEstimate: totalCtx,
+        signals: [...pendingSignals],
+        cooldowns,
+      },
+      policy,
+      ctx,
+    );
+
+    const isFailover = pendingSignals.some((s) => s.kind === "failover");
+    const boundedTier =
+      floorLock && !isFailover ? maxTier(proposal.tier, floorLock) : proposal.tier;
+
+    const estimate = estimateSwitchCost(
+      policy,
+      currentTier,
+      boundedTier,
+      lastUsage,
+      totalCtx,
+      Boolean(proposal.bypassCacheVeto),
+    );
+
+    writeTrace(ctx.cwd, "cache_estimate", { ...estimate });
+    writeTrace(ctx.cwd, "route_decision", {
+      phase: "level2_turn",
+      turnIndex: event.turnIndex,
+      engine: proposal.engine,
+      proposedTier: proposal.tier,
+      boundedTier,
+      approved: estimate.approved,
+      reason: proposal.reason,
+      signals: pendingSignals.map((s) => s.name),
+    });
+
+    if (!estimate.approved) {
+      downgradesVetoedByCache += 1;
+    } else if (boundedTier !== currentTier || isFailover) {
+      await applyTierSwitch(boundedTier, `${proposal.reason} (${estimate.reason})`, ctx);
+    }
+
+    lastToolNames = [];
+    lastToolErrors = 0;
+    pendingSignals = [];
+  });
+
+  pi.on("session_before_compact", async (event, ctx) => {
+    const { preparation, reason, signal } = event;
+    const compTier = policy.signals.compactionTier;
+    const resolved = findAvailableModel(compTier, ctx);
+    if (!resolved) {
+      writeTrace(ctx.cwd, "compaction", {
+        reason,
+        mode: "default_fallback",
+        detail: "compaction_model_unavailable",
+        tokensBefore: preparation.tokensBefore,
+      });
+      return;
+    }
+
+    try {
+      const allMessages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+      let conversationText: string;
+      try {
+        const piPkg = await import("@earendil-works/pi-coding-agent");
+        conversationText = piPkg.serializeConversation(piPkg.convertToLlm(allMessages));
+      } catch {
+        conversationText = JSON.stringify(allMessages).slice(0, 24000);
+      }
+      const prev = preparation.previousSummary
+        ? `\n\nPrevious summary:\n${preparation.previousSummary}`
+        : "";
+      const response = await ctx.modelRegistry.complete(
+        resolved.model,
+        {
+          messages: [
+            {
+              role: "user" as const,
+              content: [
+                {
+                  type: "text" as const,
+                  text: `Summarize this coding session concisely while preserving goals, modified files, test results, errors, and next steps.${prev}\n\n<conversation>\n${conversationText}\n</conversation>`,
+                },
+              ],
+              timestamp: Date.now(),
+            },
+          ],
+        },
+        {
+          maxTokens: 4096,
+          signal,
+          cacheRetention: "none",
+          sessionId: randomUUID(),
+        },
+      );
+
+      const summary = response.content
+        .filter((c): c is { type: "text"; text: string } => c.type === "text")
+        .map((c) => c.text)
+        .join("\n")
+        .trim();
+
+      if (!summary) {
+        writeTrace(ctx.cwd, "compaction", {
+          reason,
+          mode: "default_fallback",
+          detail: "empty_summary",
+          tokensBefore: preparation.tokensBefore,
+        });
+        return;
+      }
+
+      compactionsHandled += 1;
+      const compUsage = parseUsage(response.usage);
+      writeTrace(ctx.cwd, "compaction", {
+        reason,
+        mode: "routed_compaction",
+        model: modelKey(resolved.model.provider, resolved.model.id),
+        tokensBefore: preparation.tokensBefore,
+        usage: compUsage,
+      });
+
+      return {
+        compaction: {
+          summary,
+          firstKeptEntryId: preparation.firstKeptEntryId,
+          tokensBefore: preparation.tokensBefore,
+          usage: response.usage,
+        },
+      };
+    } catch (err) {
+      writeTrace(ctx.cwd, "compaction", {
+        reason,
+        mode: "default_fallback",
+        detail: err instanceof Error ? err.message : String(err),
+        tokensBefore: preparation.tokensBefore,
+      });
+      return;
+    }
+  });
+
+  function emitFinalReceipt(cwd: string) {
+    if (receiptEmittedForRun) return;
+    receiptEmittedForRun = true;
+    const receipt = buildReceipt();
+    writeTrace(cwd, "cost_receipt", { ...receipt });
+    console.error(`[ROUTED_PI_RECEIPT] ${JSON.stringify(receipt)}`);
+  }
+
+  pi.on("agent_end", async (_event, ctx) => {
+    emitFinalReceipt(ctx.cwd);
+  });
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    emitFinalReceipt(ctx.cwd);
+  });
+
+  async function handlePin(targetArg: string, ctx: ExtensionContext) {
+    const arg = targetArg.trim();
+    if (!arg || arg === "off" || arg === "clear" || arg === "none") {
+      pinnedTarget = null;
+      writeTrace(ctx.cwd, "operator_pin", { pinnedTarget: null });
+      ctx.ui.notify("RoutedPi pin cleared; automatic routing active.", "info");
+      return;
+    }
+
+    if (arg === "economy" || arg === "standard" || arg === "premium") {
+      pinnedTarget = arg;
+      await applyTierSwitch(arg, `operator_pin:${arg}`, ctx);
+      writeTrace(ctx.cwd, "operator_pin", { pinnedTarget });
+      ctx.ui.notify(`RoutedPi pinned to tier "${arg}".`, "info");
+      return;
+    }
+
+    const slash = arg.indexOf("/");
+    if (slash > 0) {
+      const prov = arg.slice(0, slash);
+      const mid = arg.slice(slash + 1);
+      const found = ctx.modelRegistry.find(prov, mid);
+      if (!found) {
+        ctx.ui.notify(`Model "${arg}" not found in registry.`, "error");
+        return;
+      }
+      const ok = await pi.setModel(found);
+      if (!ok) {
+        ctx.ui.notify(`No auth configured for "${arg}".`, "error");
+        return;
+      }
+      pinnedTarget = arg;
+      currentTier = inferTierForModel(policy, found.provider, found.id);
+      pi.setThinkingLevel(clampThinking(found, policy.tiers[currentTier].thinkingLevel));
+      writeTrace(ctx.cwd, "operator_pin", { pinnedTarget });
+      ctx.ui.notify(`RoutedPi pinned to ${arg}.`, "info");
+      return;
+    }
+
+    ctx.ui.notify("Usage: /route pin <economy|standard|premium|provider/model|off>", "warning");
+  }
+
+  pi.registerCommand("route", {
+    description:
+      "Inspect or control routed Pi harness: /route [status|receipt|engine <heuristic|small-llm>|pin <target|off>|disable|enable]",
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      const sub = (parts[0] || "status").toLowerCase();
+
+      if (sub === "status") {
+        const r = buildReceipt();
+        const active = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : "none";
+        ctx.ui.notify(
+          `model=${active} tier=${currentTier} thinking=${pi.getThinkingLevel()} | ${formatReceiptText(r)}`,
+          "info",
+        );
+        return;
+      }
+
+      if (sub === "receipt") {
+        ctx.ui.notify(formatReceiptText(buildReceipt()), "info");
+        return;
+      }
+
+      if (sub === "engine") {
+        const next = parts[1];
+        if (next !== "heuristic" && next !== "small-llm") {
+          ctx.ui.notify("Usage: /route engine <heuristic|small-llm>", "warning");
+          return;
+        }
+        engine = createRoutingEngine(next as EngineName);
+        writeTrace(ctx.cwd, "engine_swapped", { engine: next });
+        ctx.ui.notify(`Routing engine swapped to "${next}".`, "info");
+        return;
+      }
+
+      if (sub === "pin") {
+        await handlePin(parts.slice(1).join(" "), ctx);
+        return;
+      }
+
+      if (sub === "disable" || sub === "off") {
+        disabled = true;
+        writeTrace(ctx.cwd, "operator_disable", { disabled: true });
+        ctx.ui.notify("RoutedPi automatic routing disabled.", "warning");
+        return;
+      }
+
+      if (sub === "enable" || sub === "on") {
+        disabled = false;
+        writeTrace(ctx.cwd, "operator_disable", { disabled: false });
+        ctx.ui.notify("RoutedPi automatic routing enabled.", "info");
+        return;
+      }
+
+      ctx.ui.notify(
+        "Usage: /route [status|receipt|engine <heuristic|small-llm>|pin <target|off>|disable|enable]",
+        "warning",
+      );
+    },
+  });
+
+  pi.registerCommand("route-pin", {
+    description: "Pin routing to a tier or provider/model (or 'off' to unpin)",
+    handler: async (args, ctx) => {
+      await handlePin(args, ctx);
+    },
+  });
+
+  pi.registerCommand("route-disable", {
+    description: "Disable automatic model routing for this session",
+    handler: async (_args, ctx) => {
+      disabled = true;
+      writeTrace(ctx.cwd, "operator_disable", { disabled: true });
+      ctx.ui.notify("RoutedPi automatic routing disabled.", "warning");
+    },
+  });
+
+  pi.registerCommand("route-enable", {
+    description: "Re-enable automatic model routing for this session",
+    handler: async (_args, ctx) => {
+      disabled = false;
+      writeTrace(ctx.cwd, "operator_disable", { disabled: false });
+      ctx.ui.notify("RoutedPi automatic routing enabled.", "info");
+    },
+  });
+}

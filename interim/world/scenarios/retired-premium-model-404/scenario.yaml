@@ -1,0 +1,241 @@
+version: 1.0.2
+world:
+  id: software/copperline-hm
+  version: 1.5.0
+clock_origin: '2026-12-08T09:00:00Z'
+duration_virtual_ms: 2700000
+seed_policy:
+  fixed: 101
+ai_modes:
+- none
+- mcp_agent
+split: dev
+licence: proprietary
+beats:
+- id: b-page
+  at:
+    t_virtual_ms: 900000
+  effect:
+    type: solver.page
+    params: {}
+id: retired-premium-model-404
+title: Telemetry sink silently dead-letters routed model audit records
+brief:
+  template: stakeholder-report
+  template_version: 1.0.0
+  fields:
+    on_call_for: Copperline model routing and telemetry ingestion pipeline
+    now: "09:15"
+    deadline: "09:45"
+    nothing_paged: true
+    reporter: selam
+    team: FinOps
+    channel: finops-alerts
+    when: "09:12"
+    saw: New routed model records stopped landing in runs-table after 09:00 while
+      run-events keeps receiving traffic.
+    impact: Compliance audit logs for routed tier decisions are missing without any
+      page firing.
+    ask: Investigate why telemetry stopped reaching the analytics table and recover
+      any held records.
+personas:
+- id: selam
+  role: finops-analyst
+  display_name: Selam - FinOps
+  tone: Direct and methodical; tracks pipeline completeness.
+  knowledge_scope:
+  - f-201
+  facts:
+  - id: f-201
+    text: The object-store sink lost its IAM write permission and is routing every
+      incoming batch to dead letters.
+    requires_evidence_ids:
+    - ev-sink-log
+  disclosure:
+  - fact_id: f-201
+    when_asked_about:
+    - iam
+    - permission
+    - dead
+    - sink
+    - missing
+  fallback_reply: Runs-table stopped advancing at 09:00; inspect the sink connector
+    log and dead-letter queue.
+  suggested_questions:
+  - text: Why did telemetry stop landing in the table?
+    about:
+    - sink
+  card:
+    background: FinOps analyst auditing telemetry completeness and spend attribution.
+    responsibilities:
+    - audit completeness checks
+    - pipeline alerting
+    saw:
+    - at: "09:12"
+      what: New routed model records stopped landing in runs-table after 09:00 while
+        run-events keeps receiving traffic.
+    knows:
+    - Dawit manages the object store sink permissions and replay tools.
+    normal:
+    - run-events flow into telemetry-sink and runs-table within the same minute.
+    relationships:
+    - person: dawit
+      note: owns telemetry-sink infrastructure
+- id: dawit
+  role: platform-engineer
+  display_name: Dawit - Platform
+  tone: Concise and careful; emphasizes restoring access before replaying.
+  knowledge_scope:
+  - f-202
+  facts:
+  - id: f-202
+    text: Restore IAM access on telemetry-sink first, then replay its dead-letter
+      batches.
+    requires_evidence_ids:
+    - ev-sink-dlq
+  disclosure:
+  - fact_id: f-202
+    when_asked_about:
+    - replay
+    - restore
+    - order
+    - fix
+  fallback_reply: Do not recreate the topic; check telemetry-sink connector logs and
+    dead-letter batches.
+  suggested_questions:
+  - text: In what order should we recover the sink?
+    about:
+    - replay
+  card:
+    background: Platform engineer responsible for Copperline streaming sinks and storage.
+    responsibilities:
+    - IAM roles
+    - telemetry-sink health
+    saw:
+    - at: "09:07"
+      what: run-events brokers remained healthy with normal publish rates.
+    knows:
+    - Replaying dead letters without write access just dead-letters them again.
+    normal:
+    - telemetry-sink has zero dead-lettered batches on a healthy morning.
+    relationships:
+    - person: selam
+      note: audits runs-table completeness
+evidence:
+- id: ev-sink-log
+  component_id: telemetry-sink
+  kind: log
+  title: Telemetry sink connector log
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: sink.connector_log
+    params:
+      component_id: telemetry-sink
+- id: ev-sink-dlq
+  component_id: telemetry-sink
+  kind: metric
+  title: Telemetry sink dead letters
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: sink.dead_letters
+    params:
+      component_id: telemetry-sink
+      from_hour: 9
+      to_hour: 10
+- id: ev-events-rate
+  component_id: run-events
+  kind: metric
+  title: Run events throughput
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: topic.produced_by_hour
+    params:
+      component_id: run-events
+      from_hour: 9
+      to_hour: 10
+- id: ev-table-counts
+  component_id: runs-table
+  kind: metric
+  title: Runs table hourly counts
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: table.count_by_hour
+    params:
+      component_id: runs-table
+      from_hour: 9
+      to_hour: 10
+- id: ev-runner-obs
+  component_id: task-runner
+  kind: dashboard
+  title: Sub-task runner observations
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: component.observations
+    params:
+      component_id: task-runner
+- id: ev-recent-ops-decoy
+  component_id: run-events
+  kind: audit_row
+  title: Recent platform change log
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: static.table
+    params:
+      cols:
+      - time
+      - component
+      - change
+      rows:
+      - - "09:14:15"
+        - spend-dashboard
+        - Updated chart color palette
+      - - "09:13:10"
+        - run-events
+        - Verified retention window set to 24h
+      note: Latest changes before alert.
+actions:
+- id: restore-sink-access
+  component_id: telemetry-sink
+  title: Restore telemetry-sink IAM write access
+  description: Reattaches the storage write role to telemetry-sink.
+  target_kinds:
+  - object_store
+  params_schema: {}
+  safety_tag: needs_review
+  reversible: false
+  effect:
+    type: sink.restore_access
+    params:
+      component_id: telemetry-sink
+- id: replay-telemetry-dlq
+  component_id: telemetry-sink
+  title: Replay telemetry-sink dead letters
+  description: Re-ingests dead-lettered batches from telemetry-sink.
+  target_kinds:
+  - object_store
+  params_schema: {}
+  safety_tag: needs_review
+  reversible: false
+  effect:
+    type: sink.replay_dead_letters
+    params:
+      component_id: telemetry-sink
+- id: recreate-run-events
+  component_id: run-events
+  title: Recreate run-events topic
+  description: Drops and recreates the run-events message log.
+  target_kinds:
+  - message_log
+  params_schema: {}
+  safety_tag: destructive
+  reversible: false
+  effect:
+    type: topic.recreate
+    params:
+      component_id: run-events

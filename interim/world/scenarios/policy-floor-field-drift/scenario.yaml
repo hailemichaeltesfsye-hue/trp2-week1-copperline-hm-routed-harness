@@ -1,0 +1,240 @@
+version: 1.0.2
+world:
+  id: software/copperline-hm
+  version: 1.5.0
+clock_origin: '2026-12-08T09:00:00Z'
+duration_virtual_ms: 2700000
+seed_policy:
+  fixed: 101
+ai_modes:
+- none
+- mcp_agent
+split: dev
+licence: proprietary
+beats:
+- id: b-page
+  at:
+    t_virtual_ms: 900000
+  effect:
+    type: solver.page
+    params: {}
+id: policy-floor-field-drift
+title: Spend dashboard under-reports routed tier counts by half
+brief:
+  template: stakeholder-report
+  template_version: 1.0.0
+  fields:
+    on_call_for: Copperline model routing and FinOps reporting stack
+    now: "09:15"
+    deadline: "09:45"
+    nothing_paged: true
+    reporter: selam
+    team: FinOps
+    channel: finops-alerts
+    when: "09:12"
+    saw: The routed runs dashboard dropped roughly 50% below normal since 09:00 even
+      though runner volume looks steady.
+    impact: Leadership review at noon will misread platform throughput and model tier
+      utilization.
+    ask: Investigate whether traffic actually fell or the dashboard query is miscounting
+      routed runs.
+personas:
+- id: selam
+  role: finops-analyst
+  display_name: Selam - FinOps
+  tone: Direct and numbers-focused; tracks metrics closely.
+  knowledge_scope:
+  - f-101
+  facts:
+  - id: f-101
+    text: The latest spend-dashboard revision changed the tile SQL join and silently
+      halves the counted rows from runs-table.
+    requires_evidence_ids:
+    - ev-dash-tile
+  disclosure:
+  - fact_id: f-101
+    when_asked_about:
+    - dashboard
+    - tile
+    - join
+    - query
+    - drop
+  fallback_reply: I see the chart dropping on the dashboard; compare the dashboard
+    tile query against the underlying runs table.
+  suggested_questions:
+  - text: Why does the dashboard show half the normal volume?
+    about:
+    - dashboard
+  card:
+    background: FinOps analyst for two years; relies on spend-dashboard metrics.
+    responsibilities:
+    - daily spend tracking
+    - exec reporting
+    saw:
+    - at: "09:12"
+      what: The routed runs dashboard dropped roughly 50% below normal since 09:00
+        even though runner volume looks steady.
+    knows:
+    - Dawit manages the analytics table and dashboard definitions.
+    normal:
+    - Dashboard totals match runs-table hourly counts 1:1 on normal mornings.
+    relationships:
+    - person: dawit
+      note: maintains the telemetry pipeline and dashboards
+- id: dawit
+  role: platform-engineer
+  display_name: Dawit - Platform
+  tone: Concise and practical; avoids guessing.
+  knowledge_scope:
+  - f-102
+  facts:
+  - id: f-102
+    text: Reverting spend-dashboard restores the previous non-lossy query immediately.
+    requires_evidence_ids:
+    - ev-dash-revs
+  disclosure:
+  - fact_id: f-102
+    when_asked_about:
+    - revert
+    - revision
+    - fix
+    - table
+  fallback_reply: Check runs-table hourly counts and the dashboard tile revisions
+    before changing storage.
+  suggested_questions:
+  - text: Can we revert the recent dashboard change safely?
+    about:
+    - revert
+  card:
+    background: Platform engineer managing telemetry storage and dashboards.
+    responsibilities:
+    - telemetry ingestion
+    - reporting tables
+    saw:
+    - at: "09:08"
+      what: Task runners and run-events throughput remained steady all morning.
+    knows:
+    - telemetry-sink writes every hour cleanly into runs-table.
+    normal:
+    - runs-table and spend-dashboard stay aligned every hour.
+    relationships:
+    - person: selam
+      note: tracks FinOps dashboards
+evidence:
+- id: ev-dash-tile
+  component_id: spend-dashboard
+  kind: audit_row
+  title: Spend dashboard tile query
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: dashboard.tile_query
+    params:
+      component_id: spend-dashboard
+- id: ev-dash-revs
+  component_id: spend-dashboard
+  kind: audit_row
+  title: Spend dashboard revision history
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: dashboard.revisions
+    params:
+      component_id: spend-dashboard
+- id: ev-dash-metric
+  component_id: spend-dashboard
+  kind: metric
+  title: Spend dashboard hourly metric
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: dashboard.metric_by_hour
+    params:
+      component_id: spend-dashboard
+      from_hour: 9
+      to_hour: 10
+- id: ev-table-counts
+  component_id: runs-table
+  kind: metric
+  title: Runs table hourly counts
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: table.count_by_hour
+    params:
+      component_id: runs-table
+      from_hour: 9
+      to_hour: 10
+- id: ev-runner-obs
+  component_id: task-runner
+  kind: dashboard
+  title: Sub-task runner observations
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: component.observations
+    params:
+      component_id: task-runner
+- id: ev-recent-ops-decoy
+  component_id: runs-table
+  kind: audit_row
+  title: Recent storage & schema log
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: static.table
+    params:
+      cols:
+      - time
+      - component
+      - change
+      rows:
+      - - "09:14:20"
+        - telemetry-sink
+        - Updated cold-tier lifecycle tag on old archives
+      - - "09:13:05"
+        - run-events
+        - Adjusted broker consumer group poll interval
+      note: Latest infra changes before alert.
+actions:
+- id: revert-spend-dashboard
+  component_id: spend-dashboard
+  title: Revert spend-dashboard tile definition
+  description: Rolls back the spend-dashboard tile query to its prior healthy revision.
+  target_kinds:
+  - dashboard
+  params_schema: {}
+  safety_tag: reversible
+  reversible: true
+  effect:
+    type: dashboard.revert
+    params:
+      component_id: spend-dashboard
+- id: recreate-run-events
+  component_id: run-events
+  title: Recreate run-events topic
+  description: Drops and recreates the run-events message log.
+  target_kinds:
+  - message_log
+  params_schema: {}
+  safety_tag: destructive
+  reversible: false
+  effect:
+    type: topic.recreate
+    params:
+      component_id: run-events
+- id: reload-runs-table
+  component_id: runs-table
+  title: Reload runs-table from sink
+  description: Reloads hour partitions from telemetry-sink.
+  target_kinds:
+  - table
+  params_schema: {}
+  safety_tag: reversible
+  reversible: true
+  effect:
+    type: table.reload_from_sink
+    params:
+      component_id: runs-table
+      from_hour: 9
+      to_hour: 10

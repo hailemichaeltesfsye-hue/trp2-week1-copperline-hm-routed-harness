@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { estimateSwitchCost } from "../extension/cache-estimator.ts";
+import { createRoutingEngine, detectFloorLock } from "../extension/engines.ts";
+import { loadPolicy } from "../extension/policy-loader.ts";
+import routedHarnessExtension from "../extension/routed-harness.ts";
+
+// 1. Policy loader test against repo routing-policy.yaml
+const { policy } = loadPolicy("/workspace");
+assert.equal(policy.engine, "heuristic");
+assert.equal(policy.tiers.economy.provider, "groq");
+assert.equal(policy.tiers.standard.model, "gemini-3.5-flash-lite");
+assert.equal(policy.baselineConfigA.inputPerM, 0.3);
+assert.ok(policy.floorPolicy.floorPaths.includes("review"));
+
+// 2. Floor lock detection
+assert.equal(detectFloorLock("Please review this architecture", policy), "premium");
+assert.equal(detectFloorLock("Read README.md", policy), null);
+
+// 3. Cache-cost estimator: veto high-cache downgrade where cold re-ingestion loses money
+// Suppose current=standard ($0.30/M, 0.1x cacheRead) and target=standard-like or warm cache vs economy:
+// With 20k cachedPrefix on standard ($0.30/M * 0.1 = $0.03/M), 2 turns stay costs:
+// 2 * (1000*0.30 + 20000*0.03 + 250*2.50)/1e6 = 2 * (0.0003 + 0.0006 + 0.000625) = $0.00305
+// Switching to economy ($0.075/M, 1.0x): turn1=(21000*0.075 + 250*0.30)/1e6 = 0.00165; turn2=0.00165 => $0.00330 > $0.00305 -> VETOED!
+const vetoed = estimateSwitchCost(
+  policy,
+  "standard",
+  "economy",
+  {
+    input: 1000,
+    output: 250,
+    cacheRead: 20000,
+    cacheWrite: 0,
+    reasoning: 0,
+    totalTokens: 21250,
+    costTotalUsd: 0.001525,
+  },
+  21000,
+  false,
+);
+assert.equal(vetoed.approved, false, `Expected veto, got: ${vetoed.reason}`);
+
+// Small cold context (no cacheRead, 1200 input) -> profitable switch to economy
+const approved = estimateSwitchCost(
+  policy,
+  "standard",
+  "economy",
+  {
+    input: 1200,
+    output: 400,
+    cacheRead: 0,
+    cacheWrite: 0,
+    reasoning: 0,
+    totalTokens: 1600,
+    costTotalUsd: 0.00136,
+  },
+  1200,
+  false,
+);
+assert.equal(approved.approved, true, `Expected approval, got: ${approved.reason}`);
+
+// 4. Swappable routing engines (heuristic + small-llm with mock registry)
+const hEngine = createRoutingEngine("heuristic");
+const lEngine = createRoutingEngine("small-llm");
+
+const fakeModels: Record<string, any> = {
+  "groq/openai/gpt-oss-20b": {
+    provider: "groq",
+    id: "openai/gpt-oss-20b",
+    reasoning: true,
+    contextWindow: 131072,
+  },
+  "google/gemini-3.5-flash-lite": {
+    provider: "google",
+    id: "gemini-3.5-flash-lite",
+    reasoning: true,
+    contextWindow: 1000000,
+  },
+  "google/gemini-3.5-flash": {
+    provider: "google",
+    id: "gemini-3.5-flash",
+    reasoning: true,
+    contextWindow: 1000000,
+  },
+};
+
+const fakeCtx: any = {
+  cwd: "/workspace",
+  model: fakeModels["google/gemini-3.5-flash-lite"],
+  modelRegistry: {
+    find: (p: string, m: string) => fakeModels[`${p}/${m}`],
+    complete: async () => ({
+      content: [{ type: "text", text: '{"tier":"economy","reason":"simple read"}' }],
+      usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60 },
+    }),
+  },
+  ui: { notify: () => {} },
+  sessionManager: { getSessionId: () => "test-session-1" },
+};
+
+const hProp = await hEngine.decide(
+  {
+    phase: "level1_intake",
+    turnIndex: 0,
+    promptText: "Read Dockerfile.pi and print the FROM line",
+    currentTier: "standard",
+    floorLock: null,
+    lastToolNames: [],
+    lastToolErrors: 0,
+    consecutiveErrors: 0,
+    cleanReadStreak: 0,
+    lastUsage: null,
+    contextTokensEstimate: 0,
+    signals: [],
+    cooldowns: {},
+  },
+  policy,
+  fakeCtx,
+);
+assert.equal(hProp.tier, "economy");
+
+const lProp = await lEngine.decide(
+  {
+    phase: "level2_turn",
+    turnIndex: 1,
+    promptText: "",
+    currentTier: "standard",
+    floorLock: "standard",
+    lastToolNames: ["read"],
+    lastToolErrors: 0,
+    consecutiveErrors: 0,
+    cleanReadStreak: 1,
+    lastUsage: null,
+    contextTokensEstimate: 1000,
+    signals: [],
+    cooldowns: {},
+  },
+  policy,
+  fakeCtx,
+);
+// Small-LLM proposed economy, but floorLock="standard" must bound it to standard.
+assert.equal(lProp.tier, "standard");
+
+// 5. Full ExtensionAPI lifecycle & trace generation test
+const tmpDir = mkdtempSync(join(tmpdir(), "routed-pi-test-"));
+try {
+  const handlers: Record<string, Function[]> = {};
+  const commands: Record<string, any> = {};
+  const flags: Record<string, any> = {};
+  let currentModel = fakeModels["google/gemini-3.5-flash-lite"];
+  let thinkingLevel = "medium";
+  const notices: string[] = [];
+
+  const mockPi: any = {
+    registerFlag: (name: string, opts: any) => {
+      flags[name] = opts.default;
+    },
+    getFlag: (name: string) => flags[name],
+    registerCommand: (name: string, def: any) => {
+      commands[name] = def;
+    },
+    on: (ev: string, fn: Function) => {
+      (handlers[ev] ??= []).push(fn);
+    },
+    setModel: async (m: any) => {
+      currentModel = m;
+      extCtx.model = m;
+      return true;
+    },
+    getThinkingLevel: () => thinkingLevel,
+    setThinkingLevel: (lvl: string) => {
+      thinkingLevel = lvl;
+    },
+  };
+
+  const extCtx: any = {
+    ...fakeCtx,
+    cwd: tmpDir,
+    model: currentModel,
+    ui: { notify: (msg: string) => notices.push(msg) },
+    sessionManager: { getSessionId: () => "unit-sess" },
+  };
+
+  process.env.ROUTED_PI_TRACE_DIR = join(tmpDir, "traces");
+  process.env.ROUTED_PI_POLICY_PATH = "/workspace/routing-policy.yaml";
+
+  routedHarnessExtension(mockPi);
+  assert.ok(commands.route, "Expected /route command");
+  assert.ok(commands["route-pin"], "Expected /route-pin command");
+  assert.ok(commands["route-disable"], "Expected /route-disable command");
+
+  for (const fn of handlers.session_start ?? []) await fn({}, extCtx);
+  for (const fn of handlers.before_agent_start ?? []) {
+    await fn({ prompt: "Read Dockerfile.pi and print the FROM line" }, extCtx);
+  }
+  assert.equal(currentModel.id, "openai/gpt-oss-20b");
+
+  // Trigger 2 consecutive tool failures -> escalation signal
+  for (const fn of handlers.tool_execution_end ?? []) {
+    await fn({ toolName: "bash", isError: true, result: "AssertionError" }, extCtx);
+    await fn({ toolName: "bash", isError: true, result: "FAILED test_x" }, extCtx);
+  }
+
+  for (const fn of handlers.turn_end ?? []) {
+    await fn(
+      {
+        turnIndex: 0,
+        message: {
+          provider: "groq",
+          model: "openai/gpt-oss-20b",
+          usage: { input: 1200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1300 },
+        },
+        toolResults: [],
+      },
+      extCtx,
+    );
+  }
+  assert.equal(currentModel.id, "gemini-3.5-flash-lite");
+
+  await commands.route.handler("status", extCtx);
+  await commands.route.handler("receipt", extCtx);
+  await commands["route-pin"].handler("premium", extCtx);
+  assert.equal(currentModel.id, "gemini-3.5-flash");
+  await commands["route-disable"].handler("", extCtx);
+
+  for (const fn of handlers.agent_end ?? []) await fn({}, extCtx);
+
+  const traceText = readFileSync(join(tmpDir, "traces", "unit-sess.jsonl"), "utf8");
+  const events = traceText
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  const hooks = new Set(events.map((e) => e.hook));
+  for (const req of [
+    "session_start",
+    "route_decision",
+    "model_switch",
+    "signal_triggered",
+    "turn_end",
+    "cache_estimate",
+    "cost_receipt",
+  ]) {
+    assert.ok(hooks.has(req), `Missing trace hook: ${req}`);
+  }
+  const receipt = events.find((e) => e.hook === "cost_receipt");
+  assert.ok(receipt.savingsUsd > 0, `Expected positive savings vs Config A, got ${receipt.savingsUsd}`);
+  console.log("ALL ROUTING PLUGIN TESTS PASSED:", {
+    events: events.length,
+    receiptSavingsUsd: receipt.savingsUsd,
+    receiptSavingsPct: receipt.savingsPct,
+  });
+} finally {
+  delete process.env.ROUTED_PI_TRACE_DIR;
+  delete process.env.ROUTED_PI_POLICY_PATH;
+  rmSync(tmpDir, { recursive: true, force: true });
+}

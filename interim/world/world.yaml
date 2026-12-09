@@ -1,0 +1,232 @@
+id: software/copperline-hm
+version: 1.5.0
+domain: software
+title: Copperline HM Routed Harness
+components:
+- id: task-runner
+  use: software/task-runner@1.0.0
+  title: Sub-task Runners
+  layout:
+    col: 0
+    row: 0
+  props:
+    cached_share_bp: 7000
+    floor_share_bp: 3000
+    input_tokens: 6000
+    output_tokens: 500
+    processes: 2
+    tasks_per_min: 3
+- id: model-router
+  use: software/model-router@1.0.0
+  title: Copperline Model Router
+  layout:
+    col: 1
+    row: 0
+  props:
+    api_key: team-key
+    budget_scope: shared
+    default_tier: 1
+    economy_model: gpt-oss-20b
+    standard_model: gemini-3.5-flash-lite
+    premium_model: gemini-3.5-flash
+    fallback_respects_floor: true
+    floor_paths:
+    - review
+    - plan
+    floor_tier: 3
+    max_fallbacks: 1
+    plan_rpm: 12
+    policy_field: floor
+    processes: 2
+- id: llm-provider
+  use: software/llm-provider@1.0.0
+  title: Hosted LLM Gateway
+  layout:
+    col: 2
+    row: 0
+  props:
+    api_version: v1
+    cached_price_bp: 1000
+    economy_price: 8
+    standard_price: 30
+    premium_price: 150
+    economy_model: gpt-oss-20b
+    standard_model: gemini-3.5-flash-lite
+    premium_model: gemini-3.5-flash
+    rpm_per_key: 12
+    tpm_per_key: 400000
+- id: usage-meter
+  use: software/usage-meter@1.0.0
+  title: Cost & Usage Meter
+  layout:
+    col: 3
+    row: 0
+  props:
+    cached_field: cached_tokens
+    cached_price_bp: 1000
+    daily_budget_minor: 5000
+    output_price_multiple: 5
+- id: run-events
+  use: builtin/message_log@1
+  title: run-events
+  layout:
+    col: 0
+    row: 1
+  props:
+    partitions: 3
+    rate_per_min: 10
+    retention_hours: 24
+- id: telemetry-sink
+  use: builtin/object_store@1
+  title: telemetry-sink
+  layout:
+    col: 1
+    row: 1
+  props:
+    role: sink
+    source: run-events
+    files: hourly_parquet
+- id: runs-table
+  use: builtin/table@1
+  title: lake.harness_runs
+  layout:
+    col: 2
+    row: 1
+  props:
+    source: telemetry-sink
+    partitioned_by: hour
+- id: spend-dashboard
+  use: builtin/dashboard@1
+  title: Harness Runs & Spend
+  layout:
+    col: 3
+    row: 1
+  props:
+    source: runs-table
+    metric: routed runs
+    ratio_bp: 10000
+- id: provider-usage-outbox
+  use: builtin/outbox@1
+  title: Provider usage outbox
+  layout:
+    col: 0
+    row: 2
+  props:
+    team: finops
+    label: OUTBOX
+    stat: 6 usage msgs/min
+    config:
+    - - Rate
+      - 6 / min
+    - - Max attempts
+      - '3'
+    - - Backoff
+      - linear
+    ports:
+    - id: in
+      direction: in
+    - id: out
+      direction: out
+    rate_per_min: 6
+    first_id: 910000
+    max_attempts: 3
+    retry_after_min: 1
+    backoff: linear
+- id: metering-worker
+  use: builtin/worker@1
+  title: FinOps metering worker
+  layout:
+    col: 1
+    row: 2
+  props:
+    team: finops
+    label: WORKER
+    stat: 1 replica
+    config:
+    - - Source
+      - provider-usage-outbox
+    - - Target
+      - finops-api
+    - - Batch
+      - 60 / min
+    ports:
+    - id: in
+      direction: in
+    - id: out
+      direction: out
+    source: provider-usage-outbox
+    target: finops-api
+    batch_per_min: 60
+- id: finops-api
+  use: builtin/external_api@1
+  title: FinOps billing ledger API
+  layout:
+    col: 2
+    row: 2
+  props:
+    team: integrations
+    label: EXTERNAL API
+    stat: 99.95% accepted
+    config:
+    - - Auth
+      - service key v2
+    - - Endpoint
+      - FinOps billing intake
+    ports:
+    - id: in
+      direction: in
+    key_version: 2
+- id: billing-writer
+  use: builtin/service@1
+  title: Billing record producer
+  layout:
+    col: 3
+    row: 2
+  props:
+    team: finops
+    label: SERVICE
+    stat: schema v2 writer
+    config:
+    - - Emits
+      - usage_record events
+    - - Target
+      - provider-usage-outbox
+    ports:
+    - id: out
+      direction: out
+connectors:
+- id: c-tasks
+  from: task-runner.tasks_out
+  to: model-router.tasks_in
+  kind: query
+- id: c-results
+  from: model-router.results_out
+  to: task-runner.results_in
+  kind: query
+- id: c-reqs
+  from: model-router.requests_out
+  to: llm-provider.requests_in
+  kind: query
+- id: c-resps
+  from: llm-provider.responses_out
+  to: model-router.responses_in
+  kind: query
+- id: c-usage
+  from: llm-provider.usage_out
+  to: usage-meter.usage_in
+  kind: stream
+- id: c-outbox-metering-worker
+  from: provider-usage-outbox.out
+  to: metering-worker.in
+  kind: query
+  protocol: sql
+- id: c-metering-worker-finops
+  from: metering-worker.out
+  to: finops-api.in
+  kind: query
+  protocol: rest
+- id: c-billing-writer-outbox
+  from: billing-writer.out
+  to: provider-usage-outbox.in
+  kind: query
+  protocol: sql

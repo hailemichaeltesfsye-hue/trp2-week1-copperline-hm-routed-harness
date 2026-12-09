@@ -1,0 +1,16 @@
+.env
+.env.*
+*.key
+.swan_oauth.json
+.venv/
+_pi_ref/
+__pycache__/
+*.pyc
+.DS_Store
+_simhours_skills/
+_sealed_build/
+*.zip
+sealed.yaml
+rubric.yaml
+_tmp_*
+jobs/

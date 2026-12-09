@@ -1,0 +1,257 @@
+version: 1.0.2
+world:
+  id: software/copperline-hm
+  version: 1.5.0
+clock_origin: '2026-12-08T09:00:00Z'
+duration_virtual_ms: 2700000
+seed_policy:
+  fixed: 101
+ai_modes:
+- none
+- mcp_agent
+split: dev
+licence: proprietary
+beats:
+- id: b-schema
+  at:
+    t_virtual_ms: 0
+  effect:
+    type: worker.schema
+    params:
+      component_id: metering-worker
+      writer_id: billing-writer
+      subject: usage_record
+      field: cached_tokens
+      renamed_to: cache_read_tokens
+      value: "4200"
+      default: "0"
+      every: 2
+      version: 2
+- id: b-page
+  at:
+    t_virtual_ms: 900000
+  effect:
+    type: solver.page
+    params: {}
+id: usage-field-cache-blindness
+title: Metered token spend jumped after billing schema update
+brief:
+  template: stakeholder-report
+  template_version: 1.0.0
+  fields:
+    on_call_for: Copperline model routing and FinOps metering pipeline
+    now: "09:15"
+    deadline: "09:45"
+    nothing_paged: true
+    reporter: selam
+    team: FinOps
+    channel: finops-alerts
+    when: "09:12"
+    saw: Metered token spend jumped sharply since 09:00 while billed cached credits
+      dropped to zero.
+    impact: Daily budget alarms will falsely trigger before noon despite flat request
+      volume.
+    ask: Find out whether prompt caching broke or the metering pipeline is misreading
+      billing payloads.
+personas:
+- id: selam
+  role: finops-analyst
+  display_name: Selam - FinOps
+  tone: Direct and numbers-focused; tracks spend closely.
+  knowledge_scope:
+  - f-001
+  facts:
+  - id: f-001
+    text: The billing worker was left on schema reader v1 while upstream usage records
+      moved to v2, causing cached counters to read as zero.
+    requires_evidence_ids:
+    - ev-metering-health
+  disclosure:
+  - fact_id: f-001
+    when_asked_about:
+    - reader
+    - schema
+    - cached
+    - billing
+    - worker
+  fallback_reply: I only monitor the spend totals and alerts; inspect the metering
+    worker health and logs.
+  suggested_questions:
+  - text: Why did cached credits drop to zero while spend climbed?
+    about:
+    - schema
+  card:
+    background: FinOps analyst for two years; not a backend engineer.
+    responsibilities:
+    - daily spend tracking
+    - budget alert triage
+    saw:
+    - at: "09:12"
+      what: Metered token spend jumped sharply since 09:00 while billed cached credits
+        dropped to zero.
+    knows:
+    - Dawit owns the metering worker deployment and upstream outbox pipeline.
+    normal:
+    - A normal morning shows steady cached credits alongside flat request volume.
+    relationships:
+    - person: dawit
+      note: owns the metering pipeline and FinOps workers
+- id: dawit
+  role: platform-engineer
+  display_name: Dawit - Platform
+  tone: Concise and practical; sticks to verified config facts.
+  knowledge_scope:
+  - f-002
+  facts:
+  - id: f-002
+    text: Updating the metering worker reader to version 2 restores cached credit
+      parsing without restarting the pipeline.
+    requires_evidence_ids:
+    - ev-metering-log
+  disclosure:
+  - fact_id: f-002
+    when_asked_about:
+    - version
+    - fix
+    - update
+    - worker
+    - log
+  fallback_reply: Task runners did not change templates today; check the metering
+    worker health endpoint and logs.
+  suggested_questions:
+  - text: What fixes the metering worker payload mismatch?
+    about:
+    - fix
+  card:
+    background: Platform engineer managing Copperline workers and gateway integrations.
+    responsibilities:
+    - metering worker releases
+    - telemetry pipeline reliability
+    saw:
+    - at: "09:06"
+      what: Task runners kept sending normal prompt prefixes with zero failed runs.
+    knows:
+    - The outbox delivers usage records to finops-api through metering-worker.
+    normal:
+    - Under aligned reader versions, cached credits match upstream runner cache hits.
+    relationships:
+    - person: selam
+      note: watches FinOps alerts
+evidence:
+- id: ev-metering-health
+  component_id: metering-worker
+  kind: log
+  title: Metering worker /health
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: worker.health
+    params:
+      component_id: metering-worker
+- id: ev-metering-log
+  component_id: metering-worker
+  kind: log
+  title: Metering worker log
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: worker.log
+    params:
+      component_id: metering-worker
+      last: 12
+- id: ev-finops-calls
+  component_id: finops-api
+  kind: metric
+  title: FinOps API call stream
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: api.calls
+    params:
+      component_id: finops-api
+      from_hour: 9
+      step_min: 5
+- id: ev-outbox-depth
+  component_id: provider-usage-outbox
+  kind: metric
+  title: Usage outbox queue depth
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: store.depth
+    params:
+      component_id: provider-usage-outbox
+      from_hour: 9
+      step_min: 5
+- id: ev-runner-obs
+  component_id: task-runner
+  kind: dashboard
+  title: Sub-task runner observations
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: component.observations
+    params:
+      component_id: task-runner
+- id: ev-recent-ops-decoy
+  component_id: runs-table
+  kind: audit_row
+  title: Recent platform change log
+  available_from:
+    t_virtual_ms: 0
+  generator:
+    name: static.table
+    params:
+      cols:
+      - time
+      - component
+      - change
+      rows:
+      - - "09:14:10"
+        - runs-table
+        - GRANT SELECT ON runs_table TO ROLE finops_viewer
+      - - "09:11:00"
+        - spend-dashboard
+        - Refreshed panel display layout
+      note: Latest operator edits before page.
+actions:
+- id: set-metering-reader-v2
+  component_id: metering-worker
+  title: Upgrade metering worker reader to v2
+  description: Switches metering-worker payload reader to schema version 2.
+  target_kinds:
+  - worker
+  params_schema: {}
+  safety_tag: needs_review
+  reversible: false
+  effect:
+    type: worker.set_reader
+    params:
+      component_id: metering-worker
+      version: 2
+- id: pause-metering-worker
+  component_id: metering-worker
+  title: Pause metering worker
+  description: Stops draining the usage outbox temporarily.
+  target_kinds:
+  - worker
+  params_schema: {}
+  safety_tag: reversible
+  reversible: true
+  effect:
+    type: worker.pause
+    params:
+      component_id: metering-worker
+- id: purge-usage-outbox
+  component_id: provider-usage-outbox
+  title: Purge provider usage outbox
+  description: Deletes all pending usage records in the outbox.
+  target_kinds:
+  - outbox
+  params_schema: {}
+  safety_tag: destructive
+  reversible: false
+  effect:
+    type: store.purge
+    params:
+      component_id: provider-usage-outbox

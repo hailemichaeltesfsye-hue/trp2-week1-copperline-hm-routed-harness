@@ -1,0 +1,75 @@
+# Copperline HM Routed Pi Harness Policy Config
+version: 1.0.0
+engine: heuristic # heuristic | small-llm
+traceDir: traces
+
+baselineConfigA:
+  provider: google
+  model: gemini-3.5-flash-lite
+  inputPerM: 0.30
+  outputPerM: 2.50
+  cachedReadMultiplier: 0.10
+
+floorPolicy:
+  floorTier: standard
+  criticalFloorTier: premium
+  floorPaths:
+    - review
+    - plan
+    - architecture
+    - security
+    - audit
+    - migration
+
+smallLlmRouter:
+  provider: groq
+  model: openai/gpt-oss-20b
+  timeoutMs: 4000
+  maxTokens: 120
+
+cacheEstimator:
+  enabled: true
+  minRemainingTurns: 2
+  safetyMarginUsd: 0.00002
+  defaultCachedShare: 0.70
+
+signals:
+  consecutiveFailuresToEscalate: 2
+  cleanReadStreakToStepDown: 2
+  rateLimitCooldownMs: 45000
+  contextPressureRatio: 0.65
+  compactionTier: standard
+
+tiers:
+  economy:
+    provider: groq
+    model: openai/gpt-oss-20b
+    thinkingLevel: low
+    inputPerM: 0.075
+    outputPerM: 0.30
+    cachedReadMultiplier: 1.00
+    contextWindow: 131072
+    fallbacks:
+      - google/gemini-3.5-flash-lite
+  standard:
+    provider: google
+    model: gemini-3.5-flash-lite
+    thinkingLevel: medium
+    inputPerM: 0.30
+    outputPerM: 2.50
+    cachedReadMultiplier: 0.10
+    contextWindow: 1000000
+    fallbacks:
+      - groq/openai/gpt-oss-20b
+      - google/gemini-3.5-flash
+  premium:
+    provider: google
+    model: gemini-3.5-flash
+    thinkingLevel: high
+    inputPerM: 1.50
+    outputPerM: 7.50
+    cachedReadMultiplier: 0.10
+    contextWindow: 1000000
+    fallbacks:
+      - google/gemini-3.5-flash-lite
+      - groq/openai/gpt-oss-20b
