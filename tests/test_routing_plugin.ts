@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { estimateSwitchCost } from "../extension/cache-estimator.ts";
+import { computeReferenceSpendUsd, estimateSwitchCost } from "../extension/cache-estimator.ts";
 import { createRoutingEngine, detectFloorLock } from "../extension/engines.ts";
 import { loadPolicy } from "../extension/policy-loader.ts";
 import routedHarnessExtension from "../extension/routed-harness.ts";
@@ -10,20 +10,36 @@ import routedHarnessExtension from "../extension/routed-harness.ts";
 // 1. Policy loader test against repo routing-policy.yaml
 const { policy } = loadPolicy("/workspace");
 assert.equal(policy.engine, "heuristic");
-assert.equal(policy.tiers.economy.provider, "groq");
-assert.equal(policy.tiers.standard.model, "gemini-3.5-flash-lite");
-assert.equal(policy.baselineConfigA.inputPerM, 0.3);
+assert.equal(policy.tiers.economy.provider, "openrouter");
+assert.equal(policy.tiers.economy.model, "nvidia/nemotron-3-ultra-550b-a55b:free");
+assert.equal(policy.tiers.standard.model, "gemini-4-hydrogen");
+assert.equal(policy.baselineConfigA.inputPerM, 1.5);
 assert.ok(policy.floorPolicy.floorPaths.includes("review"));
+assert.equal(policy.tiers.economy.freeTier, true);
+assert.equal(policy.baselineConfigA.inputPerM / policy.tiers.economy.inputPerM, 6);
+assert.equal(policy.baselineConfigA.outputPerM / policy.tiers.economy.outputPerM, 3.75);
+
+assert.equal(
+  computeReferenceSpendUsd(
+    { inputPerM: 1.5, outputPerM: 7.5 },
+    {
+      input: 1200,
+      output: 100,
+      cacheRead: 20000,
+      cacheWrite: 0,
+      reasoning: 0,
+      totalTokens: 21300,
+      costTotalUsd: 0,
+    },
+  ),
+  0.03255,
+);
 
 // 2. Floor lock detection
 assert.equal(detectFloorLock("Please review this architecture", policy), "premium");
 assert.equal(detectFloorLock("Read README.md", policy), null);
 
-// 3. Cache-cost estimator: veto high-cache downgrade where cold re-ingestion loses money
-// Suppose current=standard ($0.30/M, 0.1x cacheRead) and target=standard-like or warm cache vs economy:
-// With 20k cachedPrefix on standard ($0.30/M * 0.1 = $0.03/M), 2 turns stay costs:
-// 2 * (1000*0.30 + 20000*0.03 + 250*2.50)/1e6 = 2 * (0.0003 + 0.0006 + 0.000625) = $0.00305
-// Switching to economy ($0.075/M, 1.0x): turn1=(21000*0.075 + 250*0.30)/1e6 = 0.00165; turn2=0.00165 => $0.00330 > $0.00305 -> VETOED!
+// 3. Cache-cost estimator: veto a downgrade when cold-prefix re-ingestion costs more.
 const vetoed = estimateSwitchCost(
   policy,
   "standard",
@@ -66,21 +82,15 @@ const hEngine = createRoutingEngine("heuristic");
 const lEngine = createRoutingEngine("small-llm");
 
 const fakeModels: Record<string, any> = {
-  "groq/openai/gpt-oss-20b": {
-    provider: "groq",
-    id: "openai/gpt-oss-20b",
-    reasoning: true,
-    contextWindow: 131072,
-  },
-  "google/gemini-3.5-flash-lite": {
-    provider: "google",
-    id: "gemini-3.5-flash-lite",
+  "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free": {
+    provider: "openrouter",
+    id: "nvidia/nemotron-3-ultra-550b-a55b:free",
     reasoning: true,
     contextWindow: 1000000,
   },
-  "google/gemini-3.5-flash": {
+  "google/gemini-4-hydrogen": {
     provider: "google",
-    id: "gemini-3.5-flash",
+    id: "gemini-4-hydrogen",
     reasoning: true,
     contextWindow: 1000000,
   },
@@ -88,7 +98,7 @@ const fakeModels: Record<string, any> = {
 
 const fakeCtx: any = {
   cwd: "/workspace",
-  model: fakeModels["google/gemini-3.5-flash-lite"],
+  model: fakeModels["google/gemini-4-hydrogen"],
   modelRegistry: {
     find: (p: string, m: string) => fakeModels[`${p}/${m}`],
     complete: async () => ({
@@ -149,7 +159,7 @@ try {
   const handlers: Record<string, Function[]> = {};
   const commands: Record<string, any> = {};
   const flags: Record<string, any> = {};
-  let currentModel = fakeModels["google/gemini-3.5-flash-lite"];
+  let currentModel = fakeModels["google/gemini-4-hydrogen"];
   let thinkingLevel = "medium";
   const notices: string[] = [];
 
@@ -195,7 +205,7 @@ try {
   for (const fn of handlers.before_agent_start ?? []) {
     await fn({ prompt: "Read Dockerfile.pi and print the FROM line" }, extCtx);
   }
-  assert.equal(currentModel.id, "openai/gpt-oss-20b");
+  assert.equal(currentModel.id, "nvidia/nemotron-3-ultra-550b-a55b:free");
 
   // Trigger 2 consecutive tool failures -> escalation signal
   for (const fn of handlers.tool_execution_end ?? []) {
@@ -208,8 +218,8 @@ try {
       {
         turnIndex: 0,
         message: {
-          provider: "groq",
-          model: "openai/gpt-oss-20b",
+          provider: "openrouter",
+          model: "nvidia/nemotron-3-ultra-550b-a55b:free",
           usage: { input: 1200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1300 },
         },
         toolResults: [],
@@ -217,13 +227,53 @@ try {
       extCtx,
     );
   }
-  assert.equal(currentModel.id, "gemini-3.5-flash-lite");
+  assert.equal(currentModel.id, "gemini-4-hydrogen");
 
   await commands.route.handler("status", extCtx);
   await commands.route.handler("receipt", extCtx);
   await commands["route-pin"].handler("premium", extCtx);
-  assert.equal(currentModel.id, "gemini-3.5-flash");
+  assert.equal(currentModel.id, "gemini-4-hydrogen");
   await commands["route-disable"].handler("", extCtx);
+  await commands.route.handler("enable", extCtx);
+  await commands["route-pin"].handler("off", extCtx);
+
+  for (const fn of handlers.after_provider_response ?? []) {
+    await fn({ status: 413 }, extCtx);
+  }
+  for (const fn of handlers.turn_end ?? []) {
+    await fn(
+      {
+        turnIndex: 1,
+        message: {
+          provider: "google",
+          model: "gemini-4-hydrogen",
+          usage: { input: 1200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1300 },
+        },
+        toolResults: [],
+      },
+      extCtx,
+    );
+  }
+  assert.equal(currentModel.provider, "openrouter");
+
+  for (const fn of handlers.after_provider_response ?? []) {
+    await fn({ status: 429, headers: {} }, extCtx);
+  }
+  for (const fn of handlers.turn_end ?? []) {
+    await fn(
+      {
+        turnIndex: 2,
+        message: {
+          provider: "openrouter",
+          model: "nvidia/nemotron-3-ultra-550b-a55b:free",
+          usage: { input: 1200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1300 },
+        },
+        toolResults: [],
+      },
+      extCtx,
+    );
+  }
+  assert.equal(currentModel.provider, "google");
 
   for (const fn of handlers.agent_end ?? []) await fn({}, extCtx);
 
@@ -245,7 +295,15 @@ try {
     assert.ok(hooks.has(req), `Missing trace hook: ${req}`);
   }
   const receipt = events.find((e) => e.hook === "cost_receipt");
+  assert.equal(receipt.actualCostUsd, 0);
+  assert.ok(receipt.referenceCostUsd > 0);
   assert.ok(receipt.savingsUsd > 0, `Expected positive savings vs Config A, got ${receipt.savingsUsd}`);
+  const tooLargeSignal = events.find((e) => e.hook === "signal_triggered" && e.status === 413);
+  assert.ok(tooLargeSignal, "Expected HTTP 413 to be logged as a failover signal");
+  assert.equal(tooLargeSignal.retrySamePayload, false);
+  const rateLimitSignal = events.find((e) => e.hook === "signal_triggered" && e.status === 429);
+  assert.ok(rateLimitSignal, "Expected HTTP 429 to be logged as a failover signal");
+  assert.equal(rateLimitSignal.backoffMs, 500);
   console.log("ALL ROUTING PLUGIN TESTS PASSED:", {
     events: events.length,
     receiptSavingsUsd: receipt.savingsUsd,

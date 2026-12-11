@@ -43,7 +43,14 @@ not make provider requests.
 ## Provider credentials
 
 Set provider API keys in the process environment or in a local `.env` file. Do not commit
-credentials. The repository ignores `.env` files.
+credentials. `.env` is ignored, as are new run outputs and traces. Never include API key values in
+trace records or submission artifacts.
+
+## Week 1 Final
+
+The proposed free-tier pair, architecture, reference-price evidence, and test status are recorded in
+[ARCHITECTURE.md](ARCHITECTURE.md). Real Harbor results belong in [RESULTS.md](RESULTS.md); do not
+replace `Not run` entries with estimates or mock-test output.
 
 ## Sim Hours scenarios
 

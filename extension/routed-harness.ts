@@ -3,7 +3,12 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { computeTurnCostUsd, estimateSwitchCost, tierRank } from "./cache-estimator.ts";
+import {
+  computeReferenceSpendUsd,
+  computeTurnCostUsd,
+  estimateSwitchCost,
+  tierRank,
+} from "./cache-estimator.ts";
 import { createRoutingEngine, detectFloorLock, maxTier, type RoutingEngine } from "./engines.ts";
 import { loadPolicy } from "./policy-loader.ts";
 import type {
@@ -20,7 +25,7 @@ import type {
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FAILURE_OUTPUT_RE =
   /\b(FAILED|AssertionError|Traceback \(most recent call last\)|SyntaxError|ReferenceError|TypeError|ENOENT|exit code [1-9]\d*)\b/;
-const RATE_LIMIT_RE = /\b(429|rate[ _-]?limit|too many requests|quota|overloaded|503|529)\b/i;
+const RATE_LIMIT_RE = /\b(413|429|rate[ _-]?limit|too many requests|quota|overloaded|503|529)\b/i;
 const MODEL_404_RE = /\b(404|model_not_found|does not exist|not found|retired)\b/i;
 
 function resolveTraceDir(cwd: string, policy: PolicyConfig): string {
@@ -30,6 +35,23 @@ function resolveTraceDir(cwd: string, policy: PolicyConfig): string {
 
 function modelKey(provider: string, modelId: string): string {
   return `${provider}/${modelId}`;
+}
+
+function providerKeyLabel(provider: string): string {
+  if (provider === "google") return "GEMINI_API_KEY";
+  if (provider === "openrouter") return "OPENROUTER_API_KEY";
+  return "unmapped-provider-key";
+}
+
+function retryAfterMs(headers: unknown): number | null {
+  if (!headers || typeof headers !== "object") return null;
+  const record = headers as Record<string, unknown>;
+  const value = Object.entries(record).find(([name]) => name.toLowerCase() === "retry-after")?.[1];
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.min(30000, Math.max(0, seconds * 1000));
+  const date = Date.parse(String(value));
+  return Number.isFinite(date) ? Math.min(30000, Math.max(0, date - Date.now())) : null;
 }
 
 function parseUsage(raw: unknown): UsageSnapshot {
@@ -98,7 +120,10 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   let receiptEmittedForRun = false;
 
   const cooldowns: Record<string, number> = {};
+  const transientFailures: Record<string, number> = {};
   const turnCosts: TurnCostRecord[] = [];
+  let providerCallIndex = 0;
+  let activeCallIndex = 0;
 
   function writeTrace(cwd: string, hook: string, payload: Record<string, unknown>) {
     try {
@@ -231,17 +256,20 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
 
   function buildReceipt(): CostReceipt {
     const byTier: CostReceipt["byTier"] = {
-      economy: { turns: 0, actualCostUsd: 0, configACostUsd: 0 },
-      standard: { turns: 0, actualCostUsd: 0, configACostUsd: 0 },
-      premium: { turns: 0, actualCostUsd: 0, configACostUsd: 0 },
+      economy: { turns: 0, actualCostUsd: 0, referenceCostUsd: 0, configACostUsd: 0 },
+      standard: { turns: 0, actualCostUsd: 0, referenceCostUsd: 0, configACostUsd: 0 },
+      premium: { turns: 0, actualCostUsd: 0, referenceCostUsd: 0, configACostUsd: 0 },
     };
     let actualCostUsd = 0;
+    let referenceCostUsd = 0;
     let configACostUsd = 0;
     for (const r of turnCosts) {
       actualCostUsd += r.actualCostUsd;
+      referenceCostUsd += r.referenceCostUsd;
       configACostUsd += r.configACostUsd;
       byTier[r.tier].turns += 1;
       byTier[r.tier].actualCostUsd += r.actualCostUsd;
+      byTier[r.tier].referenceCostUsd += r.referenceCostUsd;
       byTier[r.tier].configACostUsd += r.configACostUsd;
     }
     const savingsUsd = configACostUsd - actualCostUsd;
@@ -251,6 +279,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       engine: engine.name,
       turns: turnCosts.length,
       actualCostUsd: Number(actualCostUsd.toFixed(8)),
+      referenceCostUsd: Number(referenceCostUsd.toFixed(8)),
       configACostUsd: Number(configACostUsd.toFixed(8)),
       savingsUsd: Number(savingsUsd.toFixed(8)),
       savingsPct: Number(savingsPct.toFixed(2)),
@@ -268,7 +297,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   function formatReceiptText(r: CostReceipt): string {
     return [
       `[RoutedPi Receipt] session=${r.sessionId} engine=${r.engine} turns=${r.turns}`,
-      `Actual=$${r.actualCostUsd.toFixed(6)} | ConfigA(${policy.baselineConfigA.provider}/${policy.baselineConfigA.model})=$${r.configACostUsd.toFixed(6)} | Savings=$${r.savingsUsd.toFixed(6)} (${r.savingsPct.toFixed(1)}%)`,
+      `Actual=$${r.actualCostUsd.toFixed(6)} | Reference=$${r.referenceCostUsd.toFixed(6)} | ConfigA(${policy.baselineConfigA.provider}/${policy.baselineConfigA.model})=$${r.configACostUsd.toFixed(6)} | Savings=$${r.savingsUsd.toFixed(6)} (${r.savingsPct.toFixed(1)}%)`,
       `Switches=${r.switchesExecuted} CacheVetoes=${r.downgradesVetoedByCache} Signals=${r.signalsTriggered} Compactions=${r.compactionsHandled} Floor=${r.floorLock ?? "none"} Pin=${r.pinnedTarget ?? "off"} Disabled=${r.disabled}`,
     ].join("\n");
   }
@@ -344,13 +373,16 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   });
 
   pi.on("before_provider_request", (event, ctx) => {
+    activeCallIndex = ++providerCallIndex;
     const payload = event.payload as Record<string, unknown> | undefined;
     const serialized = JSON.stringify(payload ?? {});
     const thinkingMarkers =
       (serialized.match(/"thinking"|thoughtSignature|"thought"/g) || []).length;
     contextTokensEstimate = Math.max(contextTokensEstimate, Math.round(serialized.length / 4));
     writeTrace(ctx.cwd, "before_provider_request", {
+      callIndex: activeCallIndex,
       ctxModel: ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : null,
+      keyLabel: ctx.model ? providerKeyLabel(ctx.model.provider) : "unknown",
       payloadModel: payload?.model ?? null,
       payloadChars: serialized.length,
       thinkingMarkers,
@@ -359,18 +391,40 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   });
 
   pi.on("after_provider_response", async (event, ctx) => {
+    if (event.status < 400) {
+      if (ctx.model) delete transientFailures[modelKey(ctx.model.provider, ctx.model.id)];
+      return;
+    }
     if (event.status >= 400) {
       const key = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : "unknown";
-      if ([404, 429, 503, 529].includes(event.status)) {
+      if ([404, 413, 429, 503, 529].includes(event.status)) {
         cooldowns[key] = Date.now() + policy.signals.rateLimitCooldownMs;
+        let backoffMs = 0;
+        if ([429, 503, 529].includes(event.status)) {
+          const attempt = transientFailures[key] ?? 0;
+          transientFailures[key] = attempt + 1;
+          backoffMs =
+            retryAfterMs(event.headers) ?? Math.min(500 * 2 ** attempt, 8000);
+          await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
+        }
         const sig: SignalEvent = {
           name: `http_${event.status}`,
           kind: "failover",
-          detail: `Provider returned HTTP ${event.status} on ${key}`,
+          detail:
+            event.status === 413
+              ? `Provider returned HTTP 413 on ${key}; do not retry this payload on the same model`
+              : `Provider returned HTTP ${event.status} on ${key}`,
         };
         pendingSignals.push(sig);
         signalsTriggered += 1;
-        writeTrace(ctx.cwd, "signal_triggered", { ...sig, model: key });
+        writeTrace(ctx.cwd, "signal_triggered", {
+          ...sig,
+          model: key,
+          callIndex: activeCallIndex,
+          status: event.status,
+          backoffMs,
+          retrySamePayload: false,
+        });
       }
     }
   });
@@ -420,21 +474,30 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
     const actualCostUsd =
       usage.costTotalUsd > 0
         ? usage.costTotalUsd
-        : computeTurnCostUsd(policy.tiers[tierForTurn], usage);
+        : policy.tiers[tierForTurn].freeTier
+          ? 0
+          : computeTurnCostUsd(policy.tiers[tierForTurn], usage);
+    const referenceCostUsd = computeReferenceSpendUsd(policy.tiers[tierForTurn], usage);
     const configACostUsd = computeTurnCostUsd(policy.baselineConfigA, usage);
 
     const record: TurnCostRecord = {
+      callIndex: activeCallIndex,
       turnIndex: event.turnIndex,
       tier: tierForTurn,
       provider,
       model,
       usage,
       actualCostUsd,
+      referenceCostUsd,
       configACostUsd,
       savingsUsd: configACostUsd - actualCostUsd,
     };
     turnCosts.push(record);
-    writeTrace(ctx.cwd, "turn_end", { ...record });
+    writeTrace(ctx.cwd, "turn_end", {
+      ...record,
+      actual_spend_usd: actualCostUsd,
+      reference_spend_usd: referenceCostUsd,
+    });
 
     // Signal check on provider error stopReason.
     const errMsg = typeof msg.errorMessage === "string" ? msg.errorMessage : "";

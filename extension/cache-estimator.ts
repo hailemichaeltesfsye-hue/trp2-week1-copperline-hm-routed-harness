@@ -22,6 +22,15 @@ export function computeTurnCostUsd(
   return uncachedCost + cachedReadCost + cacheWriteCost + outputCost;
 }
 
+export function computeReferenceSpendUsd(
+  pricing: { inputPerM: number; outputPerM: number },
+  usage: UsageSnapshot,
+): number {
+  const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+  return (inputTokens / 1_000_000) * pricing.inputPerM +
+    (usage.output / 1_000_000) * pricing.outputPerM;
+}
+
 /**
  * Pre-switch cache-cost break-even estimator.
  * Evaluates whether switching from `currentTier` to `targetTier` saves money over

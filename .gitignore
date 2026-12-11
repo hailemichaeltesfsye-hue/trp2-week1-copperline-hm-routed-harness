@@ -14,3 +14,5 @@ sealed.yaml
 rubric.yaml
 _tmp_*
 jobs/
+runs/
+traces/

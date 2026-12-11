@@ -5,10 +5,10 @@ traceDir: traces
 
 baselineConfigA:
   provider: google
-  model: gemini-3.5-flash-lite
-  inputPerM: 0.30
-  outputPerM: 2.50
-  cachedReadMultiplier: 0.10
+  model: gemini-4-hydrogen
+  inputPerM: 1.50
+  outputPerM: 7.50
+  cachedReadMultiplier: 0.05
 
 floorPolicy:
   floorTier: standard
@@ -22,8 +22,8 @@ floorPolicy:
     - migration
 
 smallLlmRouter:
-  provider: groq
-  model: openai/gpt-oss-20b
+  provider: openrouter
+  model: nvidia/nemotron-3-ultra-550b-a55b:free
   timeoutMs: 4000
   maxTokens: 120
 
@@ -42,34 +42,35 @@ signals:
 
 tiers:
   economy:
-    provider: groq
-    model: openai/gpt-oss-20b
+    provider: openrouter
+    model: nvidia/nemotron-3-ultra-550b-a55b:free
     thinkingLevel: low
-    inputPerM: 0.075
-    outputPerM: 0.30
+    inputPerM: 0.25
+    outputPerM: 2.00
     cachedReadMultiplier: 1.00
-    contextWindow: 131072
+    contextWindow: 1000000
+    freeTier: true
     fallbacks:
-      - google/gemini-3.5-flash-lite
+      - google/gemini-4-hydrogen
   standard:
     provider: google
-    model: gemini-3.5-flash-lite
+    model: gemini-4-hydrogen
     thinkingLevel: medium
-    inputPerM: 0.30
-    outputPerM: 2.50
-    cachedReadMultiplier: 0.10
+    inputPerM: 1.50
+    outputPerM: 7.50
+    cachedReadMultiplier: 0.05
     contextWindow: 1000000
+    freeTier: true
     fallbacks:
-      - groq/openai/gpt-oss-20b
-      - google/gemini-3.5-flash
+      - openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
   premium:
     provider: google
-    model: gemini-3.5-flash
+    model: gemini-4-hydrogen
     thinkingLevel: high
     inputPerM: 1.50
     outputPerM: 7.50
-    cachedReadMultiplier: 0.10
+    cachedReadMultiplier: 0.05
     contextWindow: 1000000
+    freeTier: true
     fallbacks:
-      - google/gemini-3.5-flash-lite
-      - groq/openai/gpt-oss-20b
+      - openrouter/nvidia/nemotron-3-ultra-550b-a55b:free

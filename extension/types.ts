@@ -10,6 +10,7 @@ export interface TierConfig {
   outputPerM: number;
   cachedReadMultiplier: number;
   contextWindow: number;
+  freeTier: boolean;
   fallbacks: string[];
 }
 
@@ -109,12 +110,14 @@ export interface RoutingProposal {
 }
 
 export interface TurnCostRecord {
+  callIndex: number;
   turnIndex: number;
   tier: TierName;
   provider: string;
   model: string;
   usage: UsageSnapshot;
   actualCostUsd: number;
+  referenceCostUsd: number;
   configACostUsd: number;
   savingsUsd: number;
 }
@@ -124,6 +127,7 @@ export interface CostReceipt {
   engine: EngineName;
   turns: number;
   actualCostUsd: number;
+  referenceCostUsd: number;
   configACostUsd: number;
   savingsUsd: number;
   savingsPct: number;
@@ -134,5 +138,8 @@ export interface CostReceipt {
   floorLock: TierName | null;
   pinnedTarget: string | null;
   disabled: boolean;
-  byTier: Record<TierName, { turns: number; actualCostUsd: number; configACostUsd: number }>;
+  byTier: Record<
+    TierName,
+    { turns: number; actualCostUsd: number; referenceCostUsd: number; configACostUsd: number }
+  >;
 }
