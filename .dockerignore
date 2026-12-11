@@ -1,0 +1,16 @@
+.env
+.env.*
+*.key
+.swan_oauth.json
+.git
+.venv
+__pycache__/
+*.py[cod]
+node_modules/
+interim/
+jobs/
+runs/
+traces/
+_simhours_skills/
+_sealed_build/
+_tmp_*

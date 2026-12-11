@@ -124,6 +124,8 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   const turnCosts: TurnCostRecord[] = [];
   let providerCallIndex = 0;
   let activeCallIndex = 0;
+  const providerCallStartedAt: Record<number, number> = {};
+  const providerResponseAttempts: Record<number, number> = {};
 
   function writeTrace(cwd: string, hook: string, payload: Record<string, unknown>) {
     try {
@@ -374,6 +376,8 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
 
   pi.on("before_provider_request", (event, ctx) => {
     activeCallIndex = ++providerCallIndex;
+    providerCallStartedAt[activeCallIndex] = Date.now();
+    providerResponseAttempts[activeCallIndex] = 0;
     const payload = event.payload as Record<string, unknown> | undefined;
     const serialized = JSON.stringify(payload ?? {});
     const thinkingMarkers =
@@ -391,12 +395,25 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   });
 
   pi.on("after_provider_response", async (event, ctx) => {
+    const key = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : "unknown";
+    const responseAttempt = (providerResponseAttempts[activeCallIndex] ?? 0) + 1;
+    providerResponseAttempts[activeCallIndex] = responseAttempt;
+    const startedAt = providerCallStartedAt[activeCallIndex];
+    writeTrace(ctx.cwd, "provider_response", {
+      callIndex: activeCallIndex,
+      responseAttempt,
+      provider: ctx.model?.provider ?? null,
+      model: ctx.model?.id ?? null,
+      keyLabel: ctx.model ? providerKeyLabel(ctx.model.provider) : "unknown",
+      status: event.status,
+      latencyMs: startedAt === undefined ? null : Math.max(0, Date.now() - startedAt),
+    });
+
     if (event.status < 400) {
-      if (ctx.model) delete transientFailures[modelKey(ctx.model.provider, ctx.model.id)];
+      if (ctx.model) delete transientFailures[key];
       return;
     }
     if (event.status >= 400) {
-      const key = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : "unknown";
       if ([404, 413, 429, 503, 529].includes(event.status)) {
         cooldowns[key] = Date.now() + policy.signals.rateLimitCooldownMs;
         let backoffMs = 0;

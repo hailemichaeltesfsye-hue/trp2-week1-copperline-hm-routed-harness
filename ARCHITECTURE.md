@@ -50,8 +50,8 @@ its shared free-model limits.
 ## Usage, cost, logging, and secrets
 
 - Each provider request logs a monotonically increasing call index, model/provider, and an
-  environment-variable label (`GEMINI_API_KEY` or `OPENROUTER_API_KEY`); raw key values are never
-  logged.
+  environment-variable label (`GEMINI_API_KEY` or `OPENROUTER_API_KEY`); each HTTP response records
+  its status, attempt index, and response latency. Raw key values are never logged.
 - Turn traces record input/output/cache token counts, provider-reported actual cost, reference
   spend, and the Config A counterfactual. Reference spend uses configured per-million-token rates;
   for a configured free-tier model with no positive provider-reported cost, actual spend is `$0`.
@@ -60,7 +60,9 @@ its shared free-model limits.
 
 ## Verification status
 
-The local Python adapter tests and mocked TypeScript routing tests pass. They do not prove provider
-access, full-prompt acceptance, tool completion, or zero live spend. The real ~33K-token Pi request
-and tool-call test, provider dashboard limits, and all 15 Harbor runs are **not yet measured**;
-see [RESULTS.md](RESULTS.md). Do not run Harbor until the live provider smoke tests are completed.
+The local Python adapter tests and mocked TypeScript routing tests pass. Two direct-Pi provider
+smoke tests accepted ~37K-token requests and completed the `read` tool call; they were not run
+through the RoutedPi extension or Harbor. The Google dashboard currently reports a rate-limit
+warning, OpenRouter's account-specific limits remain unverified, and all 15 Harbor runs are
+**not yet measured**. Do not start Google-dependent Harbor runs until Google's limit resets, and
+verify both providers' current quotas before benchmarking. See [RESULTS.md](RESULTS.md).

@@ -237,6 +237,16 @@ try {
   await commands.route.handler("enable", extCtx);
   await commands["route-pin"].handler("off", extCtx);
 
+  for (const fn of handlers.before_provider_request ?? []) {
+    await fn({ payload: { model: "gemini-4-hydrogen" } }, extCtx);
+  }
+  for (const fn of handlers.after_provider_response ?? []) {
+    await fn({ status: 200, headers: {} }, extCtx);
+  }
+
+  for (const fn of handlers.before_provider_request ?? []) {
+    await fn({ payload: { model: "gemini-4-hydrogen" } }, extCtx);
+  }
   for (const fn of handlers.after_provider_response ?? []) {
     await fn({ status: 413 }, extCtx);
   }
@@ -256,6 +266,9 @@ try {
   }
   assert.equal(currentModel.provider, "openrouter");
 
+  for (const fn of handlers.before_provider_request ?? []) {
+    await fn({ payload: { model: "nvidia/nemotron-3-ultra-550b-a55b:free" } }, extCtx);
+  }
   for (const fn of handlers.after_provider_response ?? []) {
     await fn({ status: 429, headers: {} }, extCtx);
   }
@@ -304,6 +317,10 @@ try {
   const rateLimitSignal = events.find((e) => e.hook === "signal_triggered" && e.status === 429);
   assert.ok(rateLimitSignal, "Expected HTTP 429 to be logged as a failover signal");
   assert.equal(rateLimitSignal.backoffMs, 500);
+  const providerResponses = events.filter((e) => e.hook === "provider_response");
+  assert.ok(providerResponses.some((e) => e.status === 200 && e.latencyMs >= 0));
+  assert.ok(providerResponses.some((e) => e.status === 413 && e.responseAttempt === 1));
+  assert.ok(providerResponses.some((e) => e.status === 429 && e.responseAttempt === 1));
   console.log("ALL ROUTING PLUGIN TESTS PASSED:", {
     events: events.length,
     receiptSavingsUsd: receipt.savingsUsd,
