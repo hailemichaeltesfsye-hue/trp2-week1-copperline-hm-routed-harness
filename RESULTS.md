@@ -12,7 +12,7 @@ for provider availability or `$0` live spend.
 | Provider / model | ~33K opening request | Tool call completed | Usage reported | Dashboard limits | Actual spend | Status |
 |---|---|---|---|---|---:|---|
 | Google AI Studio / `gemini-4-hydrogen` | Passed; first response reported 37,370 input tokens | `read` tool succeeded (`isError=false`) | First response: 37,370 input / 38 output; follow-up: 2,761 input / 35 output / 35,321 cache-read | Latest screenshot: selected project `amazon clone`; free tier 5 RPM, 250K TPM, 20 RPD; 28-day peak 2/5 RPM, 147.46K/250K TPM, 2/20 RPD; banner says nearing a rate limit. Whether this is the project used by the local key is unverified. | User reports Google billing dashboard showed $0.00; Pi JSON reported `usage.cost.total` of $0.075196 and $0.0130062 | Verify local key's project and quota before Google runs |
-| OpenRouter / `nvidia/nemotron-3-ultra-550b-a55b:free` | Passed; earlier 37,652-input request and new-key 1,621-input request | Earlier `read` tool succeeded (`isError=false`); new-key short reply succeeded | Earlier smoke: 37,652 input / 118 output, then 3,457 input / 37 output / 35,072 cache-read. New-key smoke: 1,621 input / 31 output | Numeric account/model limits remain unknown. Earlier activity view showed about 76.3K tokens on a selected key; the new key page showed no prior use before this smoke. | Pi reported $0 for both earlier responses and the new-key smoke; latest dashboard spend after the new-key smoke not checked | Check account-specific free-model limit and latest spend |
+| OpenRouter / `nvidia/nemotron-3-ultra-550b-a55b:free` | Passed; earlier 37,652-input request and new-key 1,621-input request | Earlier `read` tool succeeded (`isError=false`); new-key short reply succeeded | Earlier smoke: 37,652 input / 118 output, then 3,457 input / 37 output / 35,072 cache-read. New-key smoke: 1,621 input / 31 output. Harbor Config B: 3,365,392 input / 3,156,480 cached / 12,000 output | Numeric account/model limits remain unknown. Earlier activity view showed about 76.3K tokens on a selected key. | Latest past-month account Activity screenshot shows $0.00 total spend across 53 requests and 3.46M tokens; aggregate, not attributed to this individual run | Aggregate spend shows $0; verify per-run attribution if available |
 
 The Google smoke used the Pi CLI directly, without the RoutedPi extension or Harbor. Pi warned
 that `gemini-4-hydrogen` was not in its model catalog and used it as a custom model ID, but the
@@ -31,9 +31,11 @@ The OpenRouter smoke tests used the Pi CLI directly, without the RoutedPi extens
 earlier `:free` run completed the 37,652-input-token request and `read` tool call; Pi reported
 $0.00 usage cost for both responses, and the user confirmed the dashboard showed $0 / no charge.
 On 2026-12-12, a short request using the newly created OpenRouter key also succeeded (1,621 input,
-31 output) and Pi reported $0.00. The dashboard has not yet been rechecked after this latest call.
-An earlier activity screenshot showed about 76.3K total tokens for a selected key on Dec 11, but
-OpenRouter's account- and model-specific rate limits remain unverified.
+31 output) and Pi reported $0.00. The first Harbor Config B run later completed with 3,365,392
+input, 3,156,480 cached, and 12,000 output tokens; Harbor returned `cost_usd: null`. A subsequent
+OpenRouter Activity screenshot with the "Past 1 Month" range selected shows $0.00 total spend,
+53 requests, and 3.46M total tokens across the account. This is aggregate account evidence, not
+per-run attribution. OpenRouter's account- and model-specific rate limits remain unverified.
 
 The latest Google Projects screenshot lists `Default Gemini Project` on the Free tier with four
 keys, but does not show which project the local `GEMINI_API_KEY` belongs to or its active quota.
