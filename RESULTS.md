@@ -49,11 +49,20 @@ do not infer them from smoke tests or unit tests.
 
 | Held-out task | Config A: Google only | Config B: OpenRouter only | Routed A+B |
 |---|---|---|---|
-| `nesquena__hermes-webui-330_interface` | Not run | Not run | Not run |
+| `nesquena__hermes-webui-330_interface` | Not run | **Completed; reward 0.000 (failed task)** | Not run |
 | `pyinfra-dev__pyinfra-1679_interface` | Not run | Not run | Not run |
 | `copier-org__copier-2646` | Not run | Not run | Not run |
 | `olofk__fusesoc-776_interface` | Not run | Not run | Not run |
 | `sigma67__ytmusicapi-909_interface` | Not run | Not run | Not run |
 
-For each run, attach the task result and replayable trace, including input/output/cache tokens,
-actual spend, reference spend, provider/model, switch reason, and switch count.
+First Harbor Config B run (`jobs/2026-12-12__11-24-24`, completed 2026-12-12): one trial completed
+without an exception, but received reward `0.0` (not a task solve). Harbor reported 3,365,392
+input tokens, 3,156,480 cached tokens, and 12,000 output tokens. Harbor's aggregate `cost_usd` is
+`null`; actual spend, reference spend, and routed switch counts are therefore not available from
+this run summary. This was an unrouted Pi run with OpenRouter `nvidia/nemotron-3-ultra-550b-a55b:free`,
+not evidence for the Routed A+B configuration. Check OpenRouter's activity/billing dashboard for
+this run before continuing, and retain the local Harbor result/trajectory as the replayable evidence.
+
+For each remaining run, attach the task result and replayable trace, including input/output/cache
+tokens, actual spend, reference spend, provider/model, switch reason, and switch count where
+applicable. Do not treat a zero-reward task as a successful solve.
