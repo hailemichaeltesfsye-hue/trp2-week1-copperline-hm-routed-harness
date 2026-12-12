@@ -1,5 +1,5 @@
 # Copperline HM Routed Pi Harness Policy Config
-version: 1.0.0
+version: 1.1.0
 engine: heuristic # heuristic | small-llm
 traceDir: traces
 
@@ -20,6 +20,12 @@ floorPolicy:
     - security
     - audit
     - migration
+
+budgets:
+  maxTaskReferenceCostUsd: 0.25
+  maxTaskActualCostUsd: 0.10
+  latencyTargetMs: 8000
+  maxTurnLatencyMs: 25000
 
 smallLlmRouter:
   provider: openrouter
@@ -48,6 +54,10 @@ tiers:
     inputPerM: 0.25
     outputPerM: 2.00
     cachedReadMultiplier: 1.00
+    cacheReadPerM: 0.25
+    cacheWritePerM: 0.25
+    cacheWriteMultiplier: 1.00
+    cacheTtlMs: 300000
     contextWindow: 1000000
     freeTier: true
     fallbacks:
@@ -59,6 +69,10 @@ tiers:
     inputPerM: 1.50
     outputPerM: 7.50
     cachedReadMultiplier: 0.05
+    cacheReadPerM: 0.075
+    cacheWritePerM: 1.50
+    cacheWriteMultiplier: 1.00
+    cacheTtlMs: 300000
     contextWindow: 1000000
     freeTier: true
     fallbacks:
@@ -70,6 +84,10 @@ tiers:
     inputPerM: 1.50
     outputPerM: 7.50
     cachedReadMultiplier: 0.05
+    cacheReadPerM: 0.075
+    cacheWritePerM: 1.50
+    cacheWriteMultiplier: 1.00
+    cacheTtlMs: 300000
     contextWindow: 1000000
     freeTier: true
     fallbacks:

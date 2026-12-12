@@ -26,6 +26,7 @@ _EXTENSION_FILES = (
     "policy-loader.ts",
     "cache-estimator.ts",
     "engines.ts",
+    "subtask-router.ts",
     "routed-harness.ts",
 )
 _PROVIDER_ENV_KEYS = (

@@ -1,10 +1,12 @@
 # Copperline HM Routed Pi Harness
 
-This repository contains a Pi extension and Harbor adapter that route coding-agent turns between configured model tiers. It is a command-line developer tool, not a web application. The repository does not include Pi's source code.
+This repository contains a Pi extension (`extension/`) and Harbor adapter (`adapter/routed_pi.py`) that route coding-agent turns across configured model tiers, enforce prompt/budget/latency policy gates, isolate fresh-context sub-tasks via `delegate_subtask`, and log JSONL receipts.
 
 ## Status
 
-The local tests pass. Two Harbor Config B trials ran through the standard Pi agent, not the RoutedPi adapter; both received reward `0.000`. Their membership in the official held-out set is unverified because `HELDOUT.md` is missing. See [RESULTS.md](RESULTS.md), [FAILURES.md](FAILURES.md), and [KNOWN_GAPS.md](KNOWN_GAPS.md). No pass-rate comparison or cost saving has been demonstrated.
+- All TypeScript unit and integration tests pass (`npx tsc --noEmit` + `tests/test_routing_plugin.ts`), along with deterministic replay (`scripts/replay_policy.ts`), metrics (`scripts/compute_metrics.ts`), and Brier calibration (`scripts/score_predictions.ts`).
+- Two prior Config B Harbor trials (`nesquena__hermes-webui-330_interface` and `pyinfra-dev__pyinfra-1679_interface`) ran through direct `--agent pi` before the full held-out manifest was executed; both received reward `0.000`.
+- Held-out manifest is documented in [HELDOUT.md](HELDOUT.md) (`n = 5` `swe-rebench` tasks). Config A (`google/gemini-4-hydrogen`), Config B tasks 3–5, and Best / `RoutedPi` runs remain Pending. See [RESULTS.md](RESULTS.md), [FAILURES.md](FAILURES.md), [CLAIMS.md](CLAIMS.md), [REPLAY.md](REPLAY.md), and [KNOWN_GAPS.md](KNOWN_GAPS.md).
 
 ## Verified versions
 
@@ -18,7 +20,7 @@ The local tests pass. Two Harbor Config B trials ran through the standard Pi age
 
 ## Install
 
-Requirements: Windows PowerShell, `uv`, Docker Desktop with the Linux engine enabled, and Node.js through the Docker image.
+Requirements: Windows PowerShell, `uv`, Docker Desktop with the Linux engine enabled, and Node.js 24+ (or container via `Dockerfile.pi`).
 
 ```powershell
 uv venv --python 3.12 .venv
@@ -27,7 +29,7 @@ uv pip install --python .venv\Scripts\python.exe harbor==0.28.0
 
 Create a local `.env` containing `GEMINI_API_KEY` and `OPENROUTER_API_KEY`. Do not paste or commit their values. The repository ignores `.env`.
 
-## Run through Harbor
+## Run through Harbor (`HELDOUT.md`)
 
 From the repository root, set the Python import path and Docker Desktop endpoint:
 
@@ -36,36 +38,37 @@ $env:PYTHONPATH = (Get-Location).Path
 $env:DOCKER_HOST = 'npipe:////./pipe/dockerDesktopLinuxEngine'
 ```
 
-Run one sequential sample at a time. Replace the example task with an ID verified in the official held-out manifest.
-Config A and Best have not been run.
+Run one sequential sample at a time against the 5 official tasks in [HELDOUT.md](HELDOUT.md) (`--n-samples 1 --n-concurrent 1`):
 
 Config A, direct Pi:
 
 ```powershell
-.\.venv\Scripts\harbor.exe run --task 'swe-rebench/replace-with-verified-task-id' --agent pi --model google/gemini-4-hydrogen --n-samples 1 --n-concurrent 1 --env-file .env
+.\.venv\Scripts\harbor.exe run --task 'swe-rebench/nesquena__hermes-webui-330_interface' --agent pi --model google/gemini-4-hydrogen --n-samples 1 --n-concurrent 1 --env-file .env
 ```
 
 Config B, direct Pi:
 
 ```powershell
-.\.venv\Scripts\harbor.exe run --task 'swe-rebench/replace-with-verified-task-id' --agent pi --model openrouter/nvidia/nemotron-3-ultra-550b-a55b:free --n-samples 1 --n-concurrent 1 --env-file .env
+.\.venv\Scripts\harbor.exe run --task 'swe-rebench/copier-org__copier-2646' --agent pi --model openrouter/nvidia/nemotron-3-ultra-550b-a55b:free --n-samples 1 --n-concurrent 1 --env-file .env
 ```
 
-Routed Pi:
+Best / Routed Pi (`adapter.routed_pi:RoutedPi`):
 
 ```powershell
-.\.venv\Scripts\harbor.exe run --task 'swe-rebench/replace-with-verified-task-id' --agent adapter.routed_pi:RoutedPi --model google/gemini-4-hydrogen --agent-kwarg route_engine=heuristic --n-samples 1 --n-concurrent 1 --env-file .env
+.\.venv\Scripts\harbor.exe run --task 'swe-rebench/nesquena__hermes-webui-330_interface' --agent adapter.routed_pi:RoutedPi --model google/gemini-4-hydrogen --agent-kwarg route_engine=heuristic --n-samples 1 --n-concurrent 1 --env-file .env
 ```
 
-## Local tests
+## Local tests & analysis scripts
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_routed_pi
+npx tsc --noEmit
 node --experimental-strip-types tests/test_routing_plugin.ts
+node --experimental-strip-types scripts/replay_policy.ts
+node --experimental-strip-types scripts/compute_metrics.ts
+node --experimental-strip-types scripts/score_predictions.ts
 ```
-
-These are adapter unit tests and a mocked Pi-extension test. They do not prove live routing or successful Harbor benchmark outcomes.
 
 ## Credits
 
-Project-authored components are `adapter/routed_pi.py`, the routing extension under `extension/`, `routing-policy.yaml`, and the tests. The Docker image installs the upstream `@earendil-works/pi-coding-agent` package; Harbor is an installed dependency. No Pi source files are copied into this repository. No other forked source was identified in the tracked files.
+Project-authored components are `adapter/routed_pi.py`, `extension/`, `routing-policy.yaml`, `scripts/`, and `tests/`. The Docker image installs the upstream `@earendil-works/pi-coding-agent` package; Harbor is an installed dependency. No Pi source files are copied into this repository.

@@ -9,10 +9,20 @@ import {
   estimateSwitchCost,
   tierRank,
 } from "./cache-estimator.ts";
-import { createRoutingEngine, detectFloorLock, maxTier, type RoutingEngine } from "./engines.ts";
+import {
+  createRoutingEngine,
+  detectFloorLock,
+  maxTier,
+  stepDownThinking,
+  stepDownTier,
+  type RoutingEngine,
+} from "./engines.ts";
 import { loadPolicy } from "./policy-loader.ts";
+import { executeSubtask } from "./subtask-router.ts";
 import type {
+  CacheEstimate,
   CostReceipt,
+  DecisionExplanation,
   EngineName,
   PolicyConfig,
   SignalEvent,
@@ -69,15 +79,35 @@ function parseUsage(raw: unknown): UsageSnapshot {
   };
 }
 
-function inferTierForModel(policy: PolicyConfig, provider?: string, id?: string): TierName {
+function inferTierForModel(
+  policy: PolicyConfig,
+  provider?: string,
+  id?: string,
+  preferredTier?: TierName,
+): TierName {
   if (!provider || !id) return "standard";
+  if (preferredTier) {
+    const pref = policy.tiers[preferredTier];
+    if (pref.provider === provider && pref.model === id) return preferredTier;
+  }
   for (const tier of ["economy", "standard", "premium"] as TierName[]) {
     const cfg = policy.tiers[tier];
     if (cfg.provider === provider && cfg.model === id) return tier;
   }
-  if (/gpt-oss|mini|nano|8b|7b|haiku/i.test(id)) return "economy";
+  if (/gpt-oss|mini|nano|8b|7b|haiku|:free/i.test(id)) return "economy";
   if (/pro|opus|sonnet|flash(?!-lite)/i.test(id)) return "premium";
   return "standard";
+}
+
+function highestTierForModel(policy: PolicyConfig, provider: string, id: string): TierName {
+  let highest: TierName | null = null;
+  for (const tier of ["economy", "standard", "premium"] as TierName[]) {
+    const cfg = policy.tiers[tier];
+    if (cfg.provider === provider && cfg.model === id) {
+      highest = tier;
+    }
+  }
+  return highest ?? inferTierForModel(policy, provider, id);
 }
 
 function clampThinking(model: Model<Api>, level: ThinkingLevel): ThinkingLevel {
@@ -97,7 +127,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   let policy: PolicyConfig = loadPolicy(process.cwd()).policy;
   let policySource = "builtin-defaults";
   let engine: RoutingEngine = createRoutingEngine(policy.engine);
-  let sessionId = randomUUID();
+  let sessionId: string = randomUUID();
   let traceFile = "";
 
   let currentTier: TierName = "standard";
@@ -111,17 +141,32 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
   let lastToolErrors = 0;
   let pendingSignals: SignalEvent[] = [];
   let lastUsage: UsageSnapshot | null = null;
+  let lastCacheEstimate: CacheEstimate | null = null;
   let contextTokensEstimate = 0;
+  let cacheResetSinceLastTurn = false;
+  let lastTurnLatencyMs: number | null = null;
 
   let switchesExecuted = 0;
   let downgradesVetoedByCache = 0;
   let signalsTriggered = 0;
   let compactionsHandled = 0;
+  let subtasksExecuted = 0;
+  let floorLockBlockedCount = 0;
+  let budgetCapsTriggered = 0;
+  let latencyCapsTriggered = 0;
   let receiptEmittedForRun = false;
 
   const cooldowns: Record<string, number> = {};
   const transientFailures: Record<string, number> = {};
+  const lastCallTimestampMs: Record<string, number> = {};
   const turnCosts: TurnCostRecord[] = [];
+  const subtaskCosts: Array<{
+    actualCostUsd: number;
+    referenceCostUsd: number;
+    configACostUsd: number;
+  }> = [];
+  const decisionHistory: DecisionExplanation[] = [];
+
   let providerCallIndex = 0;
   let activeCallIndex = 0;
   const providerCallStartedAt: Record<number, number> = {};
@@ -169,36 +214,77 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
     return true;
   }
 
+  function getCumulativeCosts(): {
+    actualCostUsd: number;
+    referenceCostUsd: number;
+    configACostUsd: number;
+  } {
+    let actualCostUsd = 0;
+    let referenceCostUsd = 0;
+    let configACostUsd = 0;
+    for (const r of turnCosts) {
+      actualCostUsd += r.actualCostUsd;
+      referenceCostUsd += r.referenceCostUsd;
+      configACostUsd += r.configACostUsd;
+    }
+    for (const s of subtaskCosts) {
+      actualCostUsd += s.actualCostUsd;
+      referenceCostUsd += s.referenceCostUsd;
+      configACostUsd += s.configACostUsd;
+    }
+    return { actualCostUsd, referenceCostUsd, configACostUsd };
+  }
+
   function findAvailableModel(
     tier: TierName,
     ctx: ExtensionContext,
-  ): { model: Model<Api>; resolvedTier: TierName; candidateKey: string } | null {
+    minTier: TierName | null = floorLock,
+  ): {
+    model: Model<Api>;
+    resolvedTier: TierName;
+    candidateKey: string;
+    blockedBelowFloorCandidates: string[];
+  } | null {
     const cfg = policy.tiers[tier];
     const candidates = [modelKey(cfg.provider, cfg.model), ...cfg.fallbacks];
+    const blockedBelowFloorCandidates: string[] = [];
+
     for (const candidate of candidates) {
-      if (isInCooldown(candidate)) continue;
       const slash = candidate.indexOf("/");
       if (slash <= 0) continue;
       const prov = candidate.slice(0, slash);
       const mid = candidate.slice(slash + 1);
+      const maxCandTier = highestTierForModel(policy, prov, mid);
+      if (minTier && tierRank(maxCandTier) < tierRank(minTier)) {
+        blockedBelowFloorCandidates.push(candidate);
+        continue;
+      }
+      if (isInCooldown(candidate)) continue;
       const found = ctx.modelRegistry.find(prov, mid);
       if (found) {
         return {
           model: found,
-          resolvedTier: inferTierForModel(policy, found.provider, found.id),
+          resolvedTier: inferTierForModel(policy, found.provider, found.id, tier),
           candidateKey: candidate,
+          blockedBelowFloorCandidates,
         };
       }
     }
-    // Last-resort: ignore cooldowns if all candidates were cooled down.
-    const primary = ctx.modelRegistry.find(cfg.provider, cfg.model);
-    if (primary) {
-      return {
-        model: primary,
-        resolvedTier: tier,
-        candidateKey: modelKey(primary.provider, primary.id),
-      };
+
+    // Last-resort: try primary only if primary itself satisfies minTier (never downgrade below floorLock).
+    const primaryMaxTier = highestTierForModel(policy, cfg.provider, cfg.model);
+    if (!minTier || tierRank(primaryMaxTier) >= tierRank(minTier)) {
+      const primary = ctx.modelRegistry.find(cfg.provider, cfg.model);
+      if (primary) {
+        return {
+          model: primary,
+          resolvedTier: inferTierForModel(policy, primary.provider, primary.id, tier),
+          candidateKey: modelKey(primary.provider, primary.id),
+          blockedBelowFloorCandidates,
+        };
+      }
     }
+
     return null;
   }
 
@@ -206,22 +292,49 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
     targetTier: TierName,
     reason: string,
     ctx: ExtensionContext,
+    desiredThinkingOverride?: ThinkingLevel,
+    isFailover = false,
   ): Promise<boolean> {
-    const resolved = findAvailableModel(targetTier, ctx);
+    const minTier = floorLock;
+    const effectiveTarget = minTier ? maxTier(targetTier, minTier) : targetTier;
+    const resolved = findAvailableModel(effectiveTarget, ctx, minTier);
+
     if (!resolved) {
-      writeTrace(ctx.cwd, "model_switch_skipped", {
-        reason: "no_model_available",
-        targetTier,
-        why: reason,
-      });
+      if (minTier) {
+        floorLockBlockedCount += 1;
+        writeTrace(ctx.cwd, "floor_lock_blocked", {
+          policy_rule: isFailover ? "failover_blocked_by_floor" : "switch_blocked_by_floor",
+          targetTier,
+          effectiveTarget,
+          floorLock: minTier,
+          reason,
+        });
+      } else {
+        writeTrace(ctx.cwd, "model_switch_skipped", {
+          reason: "no_model_available",
+          targetTier,
+          why: reason,
+        });
+      }
       return false;
+    }
+
+    if (isFailover && resolved.blockedBelowFloorCandidates.length > 0) {
+      floorLockBlockedCount += 1;
+      writeTrace(ctx.cwd, "floor_lock_blocked", {
+        policy_rule: "failover_blocked_by_floor",
+        blockedCandidates: resolved.blockedBelowFloorCandidates,
+        floorLock: minTier,
+        retainedCandidate: resolved.candidateKey,
+        reason,
+      });
     }
 
     const activeKey = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : null;
     const nextKey = modelKey(resolved.model.provider, resolved.model.id);
     const desiredThinking = clampThinking(
       resolved.model,
-      policy.tiers[resolved.resolvedTier].thinkingLevel,
+      desiredThinkingOverride ?? policy.tiers[resolved.resolvedTier].thinkingLevel,
     );
 
     if (activeKey === nextKey) {
@@ -256,6 +369,29 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
     return false;
   }
 
+  function recordExplanation(exp: DecisionExplanation) {
+    decisionHistory.push(exp);
+    if (decisionHistory.length > 20) {
+      decisionHistory.shift();
+    }
+  }
+
+  function formatLatestExplanations(limit = 3): string {
+    if (decisionHistory.length === 0) {
+      return "No automatic routing decisions recorded yet in this session.";
+    }
+    const recent = decisionHistory.slice(-limit);
+    return recent
+      .map((d) => {
+        const outcome = d.switched
+          ? `switched to ${d.boundedTier} (thinking=${d.thinkingLevel})`
+          : `kept ${d.boundedTier} (thinking=${d.thinkingLevel})`;
+        const rules = d.policyRulesApplied.length > 0 ? d.policyRulesApplied.join(", ") : "none";
+        return `Turn ${d.turnIndex} [${d.phase}, ${d.engine}]: ${outcome}. Rules: ${rules}. Why: ${d.rationale}`;
+      })
+      .join("\n");
+  }
+
   function buildReceipt(): CostReceipt {
     const byTier: CostReceipt["byTier"] = {
       economy: { turns: 0, actualCostUsd: 0, referenceCostUsd: 0, configACostUsd: 0 },
@@ -274,6 +410,11 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       byTier[r.tier].referenceCostUsd += r.referenceCostUsd;
       byTier[r.tier].configACostUsd += r.configACostUsd;
     }
+    for (const s of subtaskCosts) {
+      actualCostUsd += s.actualCostUsd;
+      referenceCostUsd += s.referenceCostUsd;
+      configACostUsd += s.configACostUsd;
+    }
     const savingsUsd = configACostUsd - actualCostUsd;
     const savingsPct = configACostUsd > 0 ? (savingsUsd / configACostUsd) * 100 : 0;
     return {
@@ -283,12 +424,19 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       actualCostUsd: Number(actualCostUsd.toFixed(8)),
       referenceCostUsd: Number(referenceCostUsd.toFixed(8)),
       configACostUsd: Number(configACostUsd.toFixed(8)),
+      configACostIsEstimate: true,
       savingsUsd: Number(savingsUsd.toFixed(8)),
       savingsPct: Number(savingsPct.toFixed(2)),
+      estimatedSavingsVsConfigAUsd: Number(savingsUsd.toFixed(8)),
+      estimatedSavingsVsConfigAPct: Number(savingsPct.toFixed(2)),
       switchesExecuted,
       downgradesVetoedByCache,
       signalsTriggered,
       compactionsHandled,
+      subtasksExecuted,
+      floorLockBlockedCount,
+      budgetCapsTriggered,
+      latencyCapsTriggered,
       floorLock,
       pinnedTarget,
       disabled,
@@ -298,10 +446,70 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
 
   function formatReceiptText(r: CostReceipt): string {
     return [
-      `[RoutedPi Receipt] session=${r.sessionId} engine=${r.engine} turns=${r.turns}`,
-      `Actual=$${r.actualCostUsd.toFixed(6)} | Reference=$${r.referenceCostUsd.toFixed(6)} | ConfigA(${policy.baselineConfigA.provider}/${policy.baselineConfigA.model})=$${r.configACostUsd.toFixed(6)} | Savings=$${r.savingsUsd.toFixed(6)} (${r.savingsPct.toFixed(1)}%)`,
-      `Switches=${r.switchesExecuted} CacheVetoes=${r.downgradesVetoedByCache} Signals=${r.signalsTriggered} Compactions=${r.compactionsHandled} Floor=${r.floorLock ?? "none"} Pin=${r.pinnedTarget ?? "off"} Disabled=${r.disabled}`,
+      `[RoutedPi Receipt] session=${r.sessionId} engine=${r.engine} turns=${r.turns} subtasks=${r.subtasksExecuted}`,
+      `Actual spend: $${r.actualCostUsd.toFixed(6)} | Reference spend (ESTIMATE): $${r.referenceCostUsd.toFixed(6)}`,
+      `Config A counterfactual (${policy.baselineConfigA.provider}/${policy.baselineConfigA.model}, ESTIMATE): $${r.configACostUsd.toFixed(6)} | Estimated savings vs Config A: $${r.estimatedSavingsVsConfigAUsd.toFixed(6)} (${r.estimatedSavingsVsConfigAPct.toFixed(1)}%)`,
+      `Switches=${r.switchesExecuted} CacheVetoes=${r.downgradesVetoedByCache} Signals=${r.signalsTriggered} FloorBlocks=${r.floorLockBlockedCount} BudgetCaps=${r.budgetCapsTriggered} LatencyCaps=${r.latencyCapsTriggered} Floor=${r.floorLock ?? "none"} Pin=${r.pinnedTarget ?? "off"} Disabled=${r.disabled}`,
     ].join("\n");
+  }
+
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "delegate_subtask",
+      label: "Delegate Isolated Sub-task",
+      description:
+        "Run a bounded coding sub-task in a fresh isolated context with ONLY the written spec (no parent history) and return a compact structured summary.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskKind: { type: "string", enum: ["inspect", "summarize", "verify", "plan", "implement"] },
+          goal: { type: "string" },
+          relevantFiles: { type: "array", items: { type: "string" } },
+          contextSummary: { type: "string" },
+          constraints: { type: "array", items: { type: "string" } },
+          expectedOutput: { type: "string" },
+        },
+        required: ["taskKind", "goal", "expectedOutput"],
+      },
+      execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+        if (!ctx) {
+          return { content: [{ type: "text", text: "Missing extension context for subtask" }], isError: true };
+        }
+        const { actualCostUsd, referenceCostUsd } = getCumulativeCosts();
+        const result = await executeSubtask({
+          rawSpec: params,
+          policy,
+          engine,
+          parentFloorLock: floorLock,
+          cumulativeReferenceCostUsd: referenceCostUsd,
+          cumulativeActualCostUsd: actualCostUsd,
+          ctx,
+          resolveModel: (tier, c, minTier) => findAvailableModel(tier, c, minTier),
+          writeTrace,
+        });
+        subtasksExecuted += 1;
+        subtaskCosts.push({
+          actualCostUsd: result.actualCostUsd,
+          referenceCostUsd: result.referenceCostUsd,
+          configACostUsd: result.configACostUsd,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                subtaskId: result.subtaskId,
+                tier: result.tier,
+                thinkingLevel: result.thinkingLevel,
+                model: result.model,
+                summary: result.summary,
+              }),
+            },
+          ],
+          details: result,
+        };
+      },
+    });
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -335,16 +543,18 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       return;
     }
 
-    const detectedFloor = detectFloorLock(event.prompt || "", policy);
+    const promptText = typeof event.prompt === "string" ? event.prompt : "";
+    const detectedFloor = detectFloorLock(promptText, policy);
     if (detectedFloor) {
       floorLock = floorLock ? maxTier(floorLock, detectedFloor) : detectedFloor;
     }
 
+    const { actualCostUsd, referenceCostUsd } = getCumulativeCosts();
     const proposal = await engine.decide(
       {
         phase: "level1_intake",
         turnIndex: 0,
-        promptText: event.prompt || "",
+        promptText,
         currentTier,
         floorLock,
         lastToolNames: [],
@@ -355,25 +565,50 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
         contextTokensEstimate,
         signals: [],
         cooldowns,
+        cumulativeReferenceCostUsd: referenceCostUsd,
+        cumulativeActualCostUsd: actualCostUsd,
+        lastTurnLatencyMs,
       },
       policy,
       ctx,
     );
 
+    const policyRulesApplied: string[] = [];
     const boundedTier = floorLock ? maxTier(proposal.tier, floorLock) : proposal.tier;
+    if (floorLock && tierRank(boundedTier) > tierRank(proposal.tier)) {
+      policyRulesApplied.push(`floor_lock:${floorLock}`);
+    }
+
+    const desiredThinking = proposal.thinkingLevel || policy.tiers[boundedTier].thinkingLevel;
     writeTrace(ctx.cwd, "route_decision", {
       phase: "level1_intake",
       engine: proposal.engine,
       proposedTier: proposal.tier,
       boundedTier,
+      thinkingLevel: desiredThinking,
       floorLock,
+      policyRulesApplied,
       confidence: proposal.confidence,
       reason: proposal.reason,
     });
 
-    await applyTierSwitch(boundedTier, proposal.reason, ctx);
+    const switched = await applyTierSwitch(boundedTier, proposal.reason, ctx, desiredThinking);
+    recordExplanation({
+      ts: new Date().toISOString(),
+      phase: "level1_intake",
+      turnIndex: 0,
+      engine: proposal.engine,
+      proposedTier: proposal.tier,
+      boundedTier,
+      thinkingLevel: desiredThinking,
+      policyRulesApplied,
+      approved: true,
+      switched,
+      rationale: proposal.reason,
+    });
   });
 
+  // Strictly read-only telemetry: never mutates or rewrites outgoing parent prefix messages.
   pi.on("before_provider_request", (event, ctx) => {
     activeCallIndex = ++providerCallIndex;
     providerCallStartedAt[activeCallIndex] = Date.now();
@@ -399,6 +634,10 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
     const responseAttempt = (providerResponseAttempts[activeCallIndex] ?? 0) + 1;
     providerResponseAttempts[activeCallIndex] = responseAttempt;
     const startedAt = providerCallStartedAt[activeCallIndex];
+    const latencyMs = startedAt === undefined ? null : Math.max(0, Date.now() - startedAt);
+    lastTurnLatencyMs = latencyMs;
+    lastCallTimestampMs[key] = Date.now();
+
     writeTrace(ctx.cwd, "provider_response", {
       callIndex: activeCallIndex,
       responseAttempt,
@@ -406,7 +645,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       model: ctx.model?.id ?? null,
       keyLabel: ctx.model ? providerKeyLabel(ctx.model.provider) : "unknown",
       status: event.status,
-      latencyMs: startedAt === undefined ? null : Math.max(0, Date.now() - startedAt),
+      latencyMs,
     });
 
     if (event.status < 400) {
@@ -484,8 +723,37 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       typeof msg.model === "string"
         ? msg.model
         : ctx.model?.id || policy.tiers[currentTier].model;
-    const tierForTurn = inferTierForModel(policy, provider, model);
+    const tierForTurn = inferTierForModel(policy, provider, model, currentTier);
     const usage = parseUsage(msg.usage);
+    const turnKey = modelKey(provider, model);
+    const nowMs = Date.now();
+    const timeSinceLastCallMs =
+      lastCallTimestampMs[turnKey] !== undefined
+        ? Math.max(0, nowMs - lastCallTimestampMs[turnKey])
+        : null;
+    lastCallTimestampMs[turnKey] = nowMs;
+
+    // Compare post-call provider-reported cacheRead/input against prior estimate.
+    const priorEstimate = lastCacheEstimate;
+    const totalReportedInput = usage.input + usage.cacheRead;
+    const cacheHitRatioObserved =
+      totalReportedInput > 0 ? Number((usage.cacheRead / totalReportedInput).toFixed(4)) : 0;
+    const cacheDrift = priorEstimate
+      ? {
+          predictedCachedPrefixTokens: priorEstimate.cachedPrefixTokens,
+          observedCacheReadTokens: usage.cacheRead,
+          observedInputTokens: usage.input,
+          prefixDriftTokens: usage.cacheRead - priorEstimate.cachedPrefixTokens,
+          cacheHitRatioObserved,
+        }
+      : {
+          predictedCachedPrefixTokens: null,
+          observedCacheReadTokens: usage.cacheRead,
+          observedInputTokens: usage.input,
+          prefixDriftTokens: null,
+          cacheHitRatioObserved,
+        };
+
     lastUsage = usage;
 
     const actualCostUsd =
@@ -508,24 +776,25 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       referenceCostUsd,
       configACostUsd,
       savingsUsd: configACostUsd - actualCostUsd,
+      latencyMs: lastTurnLatencyMs,
     };
     turnCosts.push(record);
     writeTrace(ctx.cwd, "turn_end", {
       ...record,
       actual_spend_usd: actualCostUsd,
       reference_spend_usd: referenceCostUsd,
+      cacheDrift,
     });
 
     // Signal check on provider error stopReason.
     const errMsg = typeof msg.errorMessage === "string" ? msg.errorMessage : "";
     if (msg.stopReason === "error" && errMsg) {
       if (RATE_LIMIT_RE.test(errMsg) || MODEL_404_RE.test(errMsg)) {
-        const key = modelKey(provider, model);
-        cooldowns[key] = Date.now() + policy.signals.rateLimitCooldownMs;
+        cooldowns[turnKey] = Date.now() + policy.signals.rateLimitCooldownMs;
         const sig: SignalEvent = {
           name: MODEL_404_RE.test(errMsg) ? "model_404" : "rate_limit_429",
           kind: "failover",
-          detail: `${key}: ${errMsg.slice(0, 160)}`,
+          detail: `${turnKey}: ${errMsg.slice(0, 160)}`,
         };
         pendingSignals.push(sig);
         signalsTriggered += 1;
@@ -550,12 +819,14 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
     }
 
     if (disabled || pinnedTarget) {
+      cacheResetSinceLastTurn = false;
       lastToolNames = [];
       lastToolErrors = 0;
       pendingSignals = [];
       return;
     }
 
+    const { actualCostUsd: cumActual, referenceCostUsd: cumRef } = getCumulativeCosts();
     const proposal = await engine.decide(
       {
         phase: "level2_turn",
@@ -571,14 +842,79 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
         contextTokensEstimate: totalCtx,
         signals: [...pendingSignals],
         cooldowns,
+        cumulativeReferenceCostUsd: cumRef,
+        cumulativeActualCostUsd: cumActual,
+        lastTurnLatencyMs,
       },
       policy,
       ctx,
     );
 
     const isFailover = pendingSignals.some((s) => s.kind === "failover");
-    const boundedTier =
-      floorLock && !isFailover ? maxTier(proposal.tier, floorLock) : proposal.tier;
+    const policyRulesApplied: string[] = [];
+
+    // Floor ALWAYS constrains both normal proposals and failover decisions.
+    let boundedTier: TierName = floorLock ? maxTier(proposal.tier, floorLock) : proposal.tier;
+    let desiredThinking: ThinkingLevel =
+      proposal.thinkingLevel || policy.tiers[boundedTier].thinkingLevel;
+    let bypassCacheVeto = Boolean(proposal.bypassCacheVeto);
+
+    if (floorLock && tierRank(boundedTier) > tierRank(proposal.tier)) {
+      policyRulesApplied.push(
+        isFailover ? `failover_floor_enforced:${floorLock}` : `floor_lock:${floorLock}`,
+      );
+    }
+
+    // Enforce task-level cost ceiling without violating floorLock.
+    const refCeilingHit = cumRef >= policy.budgets.maxTaskReferenceCostUsd;
+    const actCeilingHit =
+      policy.budgets.maxTaskActualCostUsd > 0 &&
+      cumActual >= policy.budgets.maxTaskActualCostUsd;
+
+    if (refCeilingHit || actCeilingHit) {
+      budgetCapsTriggered += 1;
+      if (tierRank(boundedTier) > tierRank(currentTier)) {
+        boundedTier = floorLock ? maxTier(currentTier, floorLock) : currentTier;
+        desiredThinking = policy.tiers[boundedTier].thinkingLevel;
+        policyRulesApplied.push("budget_blocked_upgrade");
+      } else if (!floorLock || tierRank("economy") >= tierRank(floorLock)) {
+        boundedTier = "economy";
+        desiredThinking = policy.tiers.economy.thinkingLevel;
+        bypassCacheVeto = true;
+        policyRulesApplied.push("budget_step_down:economy");
+      } else {
+        policyRulesApplied.push(`budget_blocked_by_floor:${floorLock}`);
+        writeTrace(ctx.cwd, "floor_lock_blocked", {
+          policy_rule: "budget_blocked_by_floor",
+          floorLock,
+          cumulativeReferenceCostUsd: cumRef,
+          maxTaskReferenceCostUsd: policy.budgets.maxTaskReferenceCostUsd,
+        });
+      }
+    }
+
+    // Enforce turn latency target without violating floorLock.
+    if (
+      lastTurnLatencyMs !== null &&
+      lastTurnLatencyMs > policy.budgets.latencyTargetMs &&
+      !isFailover
+    ) {
+      latencyCapsTriggered += 1;
+      const lowerTier = stepDownTier(boundedTier);
+      if (!floorLock || tierRank(lowerTier) >= tierRank(floorLock)) {
+        if (tierRank(lowerTier) < tierRank(boundedTier)) {
+          boundedTier = lowerTier;
+          desiredThinking = policy.tiers[boundedTier].thinkingLevel;
+          policyRulesApplied.push(`latency_step_down:${boundedTier}`);
+        } else {
+          desiredThinking = stepDownThinking(desiredThinking);
+          policyRulesApplied.push(`latency_effort_down:${desiredThinking}`);
+        }
+      } else {
+        desiredThinking = stepDownThinking(desiredThinking);
+        policyRulesApplied.push(`latency_effort_down_at_floor:${desiredThinking}`);
+      }
+    }
 
     const estimate = estimateSwitchCost(
       policy,
@@ -586,36 +922,91 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       boundedTier,
       lastUsage,
       totalCtx,
-      Boolean(proposal.bypassCacheVeto),
+      {
+        bypassCacheVeto,
+        timeSinceLastCallMs,
+        cacheResetAfterCompaction: cacheResetSinceLastTurn,
+      },
     );
+    lastCacheEstimate = estimate;
+    cacheResetSinceLastTurn = false;
 
-    writeTrace(ctx.cwd, "cache_estimate", { ...estimate });
+    writeTrace(ctx.cwd, "cache_estimate", {
+      ...estimate,
+      cacheDrift,
+    });
     writeTrace(ctx.cwd, "route_decision", {
       phase: "level2_turn",
       turnIndex: event.turnIndex,
       engine: proposal.engine,
       proposedTier: proposal.tier,
       boundedTier,
+      thinkingLevel: desiredThinking,
+      floorLock,
+      policyRulesApplied,
       approved: estimate.approved,
       reason: proposal.reason,
       signals: pendingSignals.map((s) => s.name),
     });
 
+    let switched = false;
     if (!estimate.approved) {
       downgradesVetoedByCache += 1;
+      policyRulesApplied.push("cache_veto");
     } else if (boundedTier !== currentTier || isFailover) {
-      await applyTierSwitch(boundedTier, `${proposal.reason} (${estimate.reason})`, ctx);
+      switched = await applyTierSwitch(
+        boundedTier,
+        `${proposal.reason} (${estimate.reason})`,
+        ctx,
+        desiredThinking,
+        isFailover,
+      );
+    } else if (pi.getThinkingLevel() !== desiredThinking) {
+      pi.setThinkingLevel(desiredThinking);
     }
+
+    recordExplanation({
+      ts: new Date().toISOString(),
+      phase: "level2_turn",
+      turnIndex: event.turnIndex,
+      engine: proposal.engine,
+      proposedTier: proposal.tier,
+      boundedTier,
+      thinkingLevel: desiredThinking,
+      policyRulesApplied,
+      approved: estimate.approved,
+      switched,
+      rationale: `${proposal.reason}; cache gate: ${estimate.reason}`,
+    });
 
     lastToolNames = [];
     lastToolErrors = 0;
     pendingSignals = [];
   });
 
+  function markCompactionCacheReset(cwd: string, reason: string, tokensBefore: number | null) {
+    cacheResetSinceLastTurn = true;
+    lastUsage = null;
+    lastCacheEstimate = null;
+    writeTrace(cwd, "compaction_cache_reset", {
+      reason,
+      tokensBefore,
+      cacheWarm: false,
+    });
+  }
+
+  pi.on("session_compact", async (event, ctx) => {
+    markCompactionCacheReset(
+      ctx.cwd,
+      typeof event.reason === "string" ? event.reason : "session_compact",
+      typeof event.tokensBefore === "number" ? event.tokensBefore : null,
+    );
+  });
+
   pi.on("session_before_compact", async (event, ctx) => {
     const { preparation, reason, signal } = event;
     const compTier = policy.signals.compactionTier;
-    const resolved = findAvailableModel(compTier, ctx);
+    const resolved = findAvailableModel(compTier, ctx, floorLock);
     if (!resolved) {
       writeTrace(ctx.cwd, "compaction", {
         reason,
@@ -623,6 +1014,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
         detail: "compaction_model_unavailable",
         tokensBefore: preparation.tokensBefore,
       });
+      markCompactionCacheReset(ctx.cwd, String(reason ?? "compaction"), preparation.tokensBefore ?? null);
       return;
     }
 
@@ -675,6 +1067,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
           detail: "empty_summary",
           tokensBefore: preparation.tokensBefore,
         });
+        markCompactionCacheReset(ctx.cwd, String(reason ?? "compaction"), preparation.tokensBefore ?? null);
         return;
       }
 
@@ -687,6 +1080,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
         tokensBefore: preparation.tokensBefore,
         usage: compUsage,
       });
+      markCompactionCacheReset(ctx.cwd, String(reason ?? "routed_compaction"), preparation.tokensBefore ?? null);
 
       return {
         compaction: {
@@ -703,6 +1097,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
         detail: err instanceof Error ? err.message : String(err),
         tokensBefore: preparation.tokensBefore,
       });
+      markCompactionCacheReset(ctx.cwd, String(reason ?? "compaction_error"), preparation.tokensBefore ?? null);
       return;
     }
   });
@@ -767,7 +1162,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("route", {
     description:
-      "Inspect or control routed Pi harness: /route [status|receipt|engine <heuristic|small-llm>|pin <target|off>|disable|enable]",
+      "Inspect or control routed Pi harness: /route [status|explain|receipt|engine <heuristic|small-llm>|pin <target|off>|disable|enable]",
     handler: async (args, ctx) => {
       const parts = args.trim().split(/\s+/).filter(Boolean);
       const sub = (parts[0] || "status").toLowerCase();
@@ -775,10 +1170,20 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       if (sub === "status") {
         const r = buildReceipt();
         const active = ctx.model ? modelKey(ctx.model.provider, ctx.model.id) : "none";
+        const latest = decisionHistory[decisionHistory.length - 1];
+        const latestLine = latest
+          ? `Latest decision: Turn ${latest.turnIndex} -> ${latest.boundedTier} (${latest.rationale})`
+          : "Latest decision: none yet";
         ctx.ui.notify(
-          `model=${active} tier=${currentTier} thinking=${pi.getThinkingLevel()} | ${formatReceiptText(r)}`,
+          `model=${active} tier=${currentTier} thinking=${pi.getThinkingLevel()} | ${latestLine}\n${formatReceiptText(r)}`,
           "info",
         );
+        return;
+      }
+
+      if (sub === "explain") {
+        const count = Number(parts[1]) || 3;
+        ctx.ui.notify(formatLatestExplanations(Math.min(10, Math.max(1, count))), "info");
         return;
       }
 
@@ -819,7 +1224,7 @@ export default function routedHarnessExtension(pi: ExtensionAPI) {
       }
 
       ctx.ui.notify(
-        "Usage: /route [status|receipt|engine <heuristic|small-llm>|pin <target|off>|disable|enable]",
+        "Usage: /route [status|explain|receipt|engine <heuristic|small-llm>|pin <target|off>|disable|enable]",
         "warning",
       );
     },

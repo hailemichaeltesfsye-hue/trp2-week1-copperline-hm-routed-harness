@@ -1,22 +1,20 @@
-# Memo
+# Decision Memo: Copperline HM Routed Pi Harness
 
-**To:** Vice President of Engineering, GitHub Copilot
+**Recommendation:** **Hold deployment behind `ROUTED_PI` evaluation gating — do not claim cost savings or solve-rate parity yet.**  
+Local TypeScript unit/integration tests and Python adapter tests pass, and `routing-policy.yaml` (`v1.1.0`) enforces floor locks (including during failover), cache-cost break-even gates, task budgets, and isolated sub-task routing. However, **only 2 Harbor trials have run** (both Config B direct-Pi on OpenRouter `:free`, both scoring **`0.000`**), and **0 Config A or `RoutedPi` Harbor runs** exist across the 5 assigned held-out tasks in `HELDOUT.md`. Repriced local trace estimates are mixed (`-77.2%` on an economy smoke trace vs `+357.86%` on a floor-locked premium smoke trace), and at `n = 5` the minimum detectable pass-rate drop is `~88.5 pp`, so live held-out Harbor runs must complete before any production rollout decision.
 
-**From:** Copperline HM
-**Subject:** Evidence review for the Routed Pi harness
+## What an Engineer Sees On Screen
 
-## Recommendation
+Running `/route status` or `/route explain` prints the active model, plain-English decision rationale, and labelled cost estimates:
 
-Do not claim that model routing pays or improves coding-task results. Keep this as an experiment until a verified held-out evaluation compares separate, price-qualified Config A and Config B models against the routed adapter, with usable per-run cost data.
+```text
+model=openrouter/nvidia/nemotron-3-ultra-550b-a55b:free tier=economy thinking=low | Latest decision: Turn 1 -> economy (level2: clean read-only streak (2) -> economy; cache gate: net-savings=$0.026750 over 2 turns (post-compaction-cold))
+[RoutedPi Receipt] session=unit-sess engine=heuristic turns=2 subtasks=0
+Actual spend: $0.000000 | Reference spend (ESTIMATE): $0.044550
+Config A counterfactual (google/gemini-4-hydrogen, ESTIMATE): $0.008925 | Estimated savings vs Config A: $0.008925 (100.0%)
+Switches=1 CacheVetoes=1 Signals=0 FloorBlocks=0 BudgetCaps=0 LatencyCaps=0 Floor=none Pin=off Disabled=false
+```
 
-## Evidence
+## Turning Routing Off
 
-Two Harbor Config B trials were recorded. Both used OpenRouter `nvidia/nemotron-3-ultra-550b-a55b:free`, both received reward `0.000`, and Harbor reported `cost_usd: null` for both. The second result stored zero input tokens. `HELDOUT.md` is absent, so the task IDs cannot be confirmed as held out. Both saved Harbor job configs name the same OpenRouter `:free` model, so the required 3x price-gap pool rule was not met. There are no Config A or Routed results and no Best-after-fix run. This evidence cannot support a pass-rate comparison or cost-savings claim.
-
-Provider dashboards were reported as showing zero billed cost, with no Google billing setup and no OpenRouter payment method or credits. This establishes no account charge in the reported checks, not per-run cost attribution. OpenRouter's free-model daily limit remains unknown.
-
-## Operator experience
-
-An engineer can use `/route` to see the active model, tier, and receipt, or `/route receipt` to print the receipt. To stop automatic changes, use `/route disable`. To clear a manual pin and resume automatic routing, use `/route pin off`.
-
-The extension and adapter exist, and local mocked tests pass. However, the available Harbor trials used direct Pi rather than RoutedPi, both scored zero, and billing data is not present in the Harbor summaries. A controlled evaluation and reliable cost instrumentation are needed before making a product or savings decision.
+To disable automatic model switching mid-session while keeping cost receipts active, run `/route disable` (or `/route-disable`). To force a specific model or tier, run `/route pin standard` (or `/route pin off` to resume automatic routing).

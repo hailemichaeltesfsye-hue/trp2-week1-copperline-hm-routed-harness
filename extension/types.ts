@@ -9,6 +9,10 @@ export interface TierConfig {
   inputPerM: number;
   outputPerM: number;
   cachedReadMultiplier: number;
+  cacheReadPerM?: number;
+  cacheWritePerM?: number;
+  cacheWriteMultiplier?: number;
+  cacheTtlMs: number;
   contextWindow: number;
   freeTier: boolean;
   fallbacks: string[];
@@ -22,6 +26,13 @@ export interface BaselineConfigA {
   cachedReadMultiplier: number;
 }
 
+export interface BudgetPolicy {
+  maxTaskReferenceCostUsd: number;
+  maxTaskActualCostUsd: number;
+  latencyTargetMs: number;
+  maxTurnLatencyMs: number;
+}
+
 export interface PolicyConfig {
   version: string;
   engine: EngineName;
@@ -32,6 +43,7 @@ export interface PolicyConfig {
     criticalFloorTier: TierName;
     floorPaths: string[];
   };
+  budgets: BudgetPolicy;
   smallLlmRouter: {
     provider: string;
     model: string;
@@ -64,14 +76,26 @@ export interface UsageSnapshot {
   costTotalUsd: number;
 }
 
+export interface CacheEstimateOptions {
+  bypassCacheVeto?: boolean;
+  timeSinceLastCallMs?: number | null;
+  cacheResetAfterCompaction?: boolean;
+}
+
 export interface CacheEstimate {
   currentTier: TierName;
   targetTier: TierName;
   crossProvider: boolean;
   horizonTurns: number;
+  cacheWarm: boolean;
+  timeSinceLastCallMs: number | null;
+  cacheTtlMs: number;
+  cacheCompactionReset: boolean;
   uncachedTokens: number;
   cachedPrefixTokens: number;
   avgOutputTokens: number;
+  stayCacheReadPerM: number;
+  switchCacheWritePerM: number;
   stayCostUsd: number;
   switchCostUsd: number;
   deltaUsd: number;
@@ -83,10 +107,11 @@ export interface SignalEvent {
   name: string;
   kind: "escalate" | "step_down" | "failover" | "pressure";
   detail: string;
+  [key: string]: unknown;
 }
 
 export interface RoutingInput {
-  phase: "level1_intake" | "level2_turn";
+  phase: "level1_intake" | "level2_turn" | "subtask";
   turnIndex: number;
   promptText: string;
   currentTier: TierName;
@@ -99,14 +124,32 @@ export interface RoutingInput {
   contextTokensEstimate: number;
   signals: SignalEvent[];
   cooldowns: Record<string, number>;
+  cumulativeReferenceCostUsd?: number;
+  cumulativeActualCostUsd?: number;
+  lastTurnLatencyMs?: number | null;
 }
 
 export interface RoutingProposal {
   tier: TierName;
+  thinkingLevel: ThinkingLevel;
   reason: string;
   engine: EngineName;
   confidence: number;
   bypassCacheVeto?: boolean;
+}
+
+export interface DecisionExplanation {
+  ts: string;
+  phase: string;
+  turnIndex: number;
+  engine: EngineName;
+  proposedTier: TierName;
+  boundedTier: TierName;
+  thinkingLevel: ThinkingLevel;
+  policyRulesApplied: string[];
+  approved: boolean;
+  switched: boolean;
+  rationale: string;
 }
 
 export interface TurnCostRecord {
@@ -120,6 +163,7 @@ export interface TurnCostRecord {
   referenceCostUsd: number;
   configACostUsd: number;
   savingsUsd: number;
+  latencyMs?: number | null;
 }
 
 export interface CostReceipt {
@@ -129,12 +173,19 @@ export interface CostReceipt {
   actualCostUsd: number;
   referenceCostUsd: number;
   configACostUsd: number;
+  configACostIsEstimate: true;
   savingsUsd: number;
   savingsPct: number;
+  estimatedSavingsVsConfigAUsd: number;
+  estimatedSavingsVsConfigAPct: number;
   switchesExecuted: number;
   downgradesVetoedByCache: number;
   signalsTriggered: number;
   compactionsHandled: number;
+  subtasksExecuted: number;
+  floorLockBlockedCount: number;
+  budgetCapsTriggered: number;
+  latencyCapsTriggered: number;
   floorLock: TierName | null;
   pinnedTarget: string | null;
   disabled: boolean;
