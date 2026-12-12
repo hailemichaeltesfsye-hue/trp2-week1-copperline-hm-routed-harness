@@ -1,8 +1,8 @@
 # Week 1 Final Results
 
-**Status:** Direct-Pi provider smoke tests passed, and one Harbor Config B evaluation completed
-with reward 0.000. The remaining Harbor matrix is incomplete; no Harbor actual spend, reference
-spend, or routed switch counts are claimed unless explicitly recorded below.
+**Status:** Direct-Pi provider smoke tests passed, and two Harbor Config B evaluations completed;
+both received reward 0.000. The remaining Harbor matrix is incomplete; no Harbor actual spend,
+reference spend, or routed switch counts are claimed unless explicitly recorded below.
 
 The local adapter and mocked extension tests are not benchmark results and do not count as evidence
 for provider availability or `$0` live spend.
@@ -53,18 +53,19 @@ unit tests.
 | Held-out task | Config A: Google only | Config B: OpenRouter only | Routed A+B |
 |---|---|---|---|
 | `nesquena__hermes-webui-330_interface` | Not run | **Completed; reward 0.000 (failed task)** | Not run |
-| `pyinfra-dev__pyinfra-1679_interface` | Not run | Not run | Not run |
+| `pyinfra-dev__pyinfra-1679_interface` | Not run | **Completed; reward 0.000 (failed task)** | Not run |
 | `copier-org__copier-2646` | Not run | Not run | Not run |
 | `olofk__fusesoc-776_interface` | Not run | Not run | Not run |
 | `sigma67__ytmusicapi-909_interface` | Not run | Not run | Not run |
 
-First Harbor Config B run (`jobs/2026-12-12__11-24-24`, completed 2026-12-12): one trial completed
-without an exception, but received reward `0.0` (not a task solve). Harbor reported 3,365,392
-input tokens, 3,156,480 cached tokens, and 12,000 output tokens. Harbor's aggregate `cost_usd` is
-`null`; actual spend, reference spend, and routed switch counts are therefore not available from
-this run summary. This was an unrouted Pi run with OpenRouter `nvidia/nemotron-3-ultra-550b-a55b:free`,
-not evidence for the Routed A+B configuration. Check OpenRouter's activity/billing dashboard for
-this run before continuing, and retain the local Harbor result/trajectory as the replayable evidence.
+Two Harbor Config B runs completed without exceptions but both received reward `0.0` (not task
+solves). The first (`jobs/2026-12-12__11-24-24`) reported 3,365,392 input tokens, 3,156,480 cached
+tokens, and 12,000 output tokens; its aggregate `cost_usd` is `null`. The second
+(`jobs/2026-12-12__12-25-24`) took about 24m 26s; its Harbor summary reports 0 input/cache/output
+tokens and `cost_usd: null`. For both runs, actual per-run spend is not provided by Harbor's summary.
+Both were unrouted Pi runs using OpenRouter `nvidia/nemotron-3-ultra-550b-a55b:free`, not evidence
+for the Routed A+B configuration. Check OpenRouter Activity after each run; retain local Harbor
+results and trajectories as replayable evidence.
 
 For each remaining run, attach the task result and replayable trace, including input/output/cache
 tokens, actual spend, reference spend, provider/model, switch reason, and switch count where
