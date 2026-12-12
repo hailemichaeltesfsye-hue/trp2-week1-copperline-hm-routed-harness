@@ -1,60 +1,70 @@
 # Copperline HM Routed Pi Harness
 
-Copperline HM is a model-routing harness for Pi coding-agent sessions. It combines a Harbor adapter,
-a Pi extension, and a YAML policy to select model tiers, apply safety guards, estimate the cost of
-switching models, and record per-session routing traces.
+This repository contains a Pi extension and Harbor adapter that route coding-agent turns between configured model tiers. It is a command-line developer tool, not a web application. The repository does not include Pi's source code.
 
-## How it works
+## Status
 
-- The [Harbor adapter](adapter/routed_pi.py) uploads the extension and policy to the agent
-  environment, forwards configured provider credentials, and reads the latest cost receipt after a
-  run.
-- The [Pi extension](extension/routed-harness.ts) chooses an initial tier and adjusts it between
-  turns. It supports a deterministic heuristic router and an optional small-LLM router; policy
-  constraints, floor locks, cooldowns, and cache-cost checks guard model switches.
-- The [routing policy](routing-policy.yaml) defines model tiers, prices, floor paths, and routing
-  thresholds.
-- [POLICY.md](POLICY.md) describes the routing behaviour and operator commands. [PREDICTIONS.md](PREDICTIONS.md)
-  records the project's evaluation forecasts.
+The local tests pass. Two Harbor Config B trials ran through the standard Pi agent, not the RoutedPi adapter; both received reward `0.000`. Their membership in the official held-out set is unverified because `HELDOUT.md` is missing. See [RESULTS.md](RESULTS.md), [FAILURES.md](FAILURES.md), and [KNOWN_GAPS.md](KNOWN_GAPS.md). No pass-rate comparison or cost saving has been demonstrated.
 
-## Repository layout
+## Verified versions
 
-| Path | Contents |
-|---|---|
-| `adapter/` | Harbor `RoutedPi` adapter |
-| `extension/` | Pi routing extension, engines, policy loader, and cache estimator |
-| `tests/` | Python adapter tests and TypeScript extension tests |
-| `interim/world/` | Copperline HM world definition and Sim Hours scenario drafts |
-| `traces/`, `runs/`, `jobs/` | Routing observations and evaluation outputs |
-| `Dockerfile.pi` | Pi runner image based on Node.js 24 |
+| Component | Version or identifier | Source |
+|---|---|---|
+| Python | 3.12.15 | Local Harbor environment |
+| Harbor CLI/package | 0.28.0 | Local Harbor environment |
+| Pi coding agent | 0.85.1 | Pinned in `Dockerfile.pi` |
+| Node.js image | Node 24 | `Dockerfile.pi` |
+| Routed Harbor adapter | `adapter.routed_pi:RoutedPi` | This repository |
 
-## Run the tests
+## Install
 
-From the repository root, with the project Python environment and Node.js 24 available:
+Requirements: Windows PowerShell, `uv`, Docker Desktop with the Linux engine enabled, and Node.js through the Docker image.
+
+```powershell
+uv venv --python 3.12 .venv
+uv pip install --python .venv\Scripts\python.exe harbor==0.28.0
+```
+
+Create a local `.env` containing `GEMINI_API_KEY` and `OPENROUTER_API_KEY`. Do not paste or commit their values. The repository ignores `.env`.
+
+## Run through Harbor
+
+From the repository root, set the Python import path and Docker Desktop endpoint:
+
+```powershell
+$env:PYTHONPATH = (Get-Location).Path
+$env:DOCKER_HOST = 'npipe:////./pipe/dockerDesktopLinuxEngine'
+```
+
+Run one sequential sample at a time. Replace the example task with an ID verified in the official held-out manifest.
+
+Config A, direct Pi:
+
+```powershell
+.\.venv\Scripts\harbor.exe run --task 'swe-rebench/replace-with-verified-task-id' --agent pi --model google/gemini-4-hydrogen --n-samples 1 --n-concurrent 1 --env-file .env
+```
+
+Config B, direct Pi:
+
+```powershell
+.\.venv\Scripts\harbor.exe run --task 'swe-rebench/replace-with-verified-task-id' --agent pi --model openrouter/nvidia/nemotron-3-ultra-550b-a55b:free --n-samples 1 --n-concurrent 1 --env-file .env
+```
+
+Routed Pi:
+
+```powershell
+.\.venv\Scripts\harbor.exe run --task 'swe-rebench/replace-with-verified-task-id' --agent adapter.routed_pi:RoutedPi --model google/gemini-4-hydrogen --agent-kwarg route_engine=heuristic --n-samples 1 --n-concurrent 1 --env-file .env
+```
+
+## Local tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_routed_pi
 node --experimental-strip-types tests/test_routing_plugin.ts
 ```
 
-The Python adapter uses Harbor. The TypeScript test runs the extension with mocked Pi APIs and does
-not make provider requests.
+These are adapter unit tests and a mocked Pi-extension test. They do not prove live routing or successful Harbor benchmark outcomes.
 
-## Provider credentials
+## Credits
 
-Set provider API keys in the process environment or in a local `.env` file. Do not commit
-credentials. `.env` is ignored, as are new run outputs and traces. Never include API key values in
-trace records or submission artifacts.
-
-## Week 1 Final
-
-The proposed free-tier pair, architecture, reference-price evidence, and test status are recorded in
-[ARCHITECTURE.md](ARCHITECTURE.md). Real Harbor results belong in [RESULTS.md](RESULTS.md); do not
-replace `Not run` entries with estimates or mock-test output.
-
-## Sim Hours scenarios
-
-Scenario drafts are under `interim/world/scenarios/`. Use the Sim Hours project card's **Upload
-package (zip)** workflow to import and check a scenario package. Wait for its admission check to
-finish before submitting the project. A local validation result does not replace the Sim Hours
-engine's admission result.
+Project-authored components are `adapter/routed_pi.py`, the routing extension under `extension/`, `routing-policy.yaml`, and the tests. The Docker image installs the upstream `@earendil-works/pi-coding-agent` package; Harbor is an installed dependency. No Pi source files are copied into this repository. No other forked source was identified in the tracked files.

@@ -3,6 +3,10 @@
 Price and model documentation checked **2026-12-11**. These are candidates, not proof of a
 successful live run.
 
+The configured policy pair below is not evidence that the evaluation used a price-separated pool.
+The user reports that Config A and Config B used the same model, so the required 3x price-gap pool
+rule was not met. The two saved Harbor runs both used OpenRouter's `:free` model.
+
 ## Model recommendation and evidence
 
 | Tier | API provider / model | Published standard reference price per 1M tokens | Expected request charge |
@@ -47,22 +51,25 @@ possible. The extension does **not** transparently retry a failed request or rot
 Google quotas are project-scoped, and OpenRouter documents that creating extra keys does not raise
 its shared free-model limits.
 
+During failover, the implementation can bypass the configured floor. A floor is therefore not an
+absolute guarantee.
+
 ## Usage, cost, logging, and secrets
 
 - Each provider request logs a monotonically increasing call index, model/provider, and an
   environment-variable label (`GEMINI_API_KEY` or `OPENROUTER_API_KEY`); each HTTP response records
   its status, attempt index, and response latency. Raw key values are never logged.
 - Turn traces record input/output/cache token counts, provider-reported actual cost, reference
-  spend, and the Config A counterfactual. Reference spend uses configured per-million-token rates;
-  for a configured free-tier model with no positive provider-reported cost, actual spend is `$0`.
+  spend, and the Config A counterfactual. The receipt's `actualCostUsd` field is plugin telemetry:
+  if a configured free-tier model has no positive provider-reported cost, it is set to `$0`. It is
+  not a provider billing record.
 - `.env` is ignored by Git. Keep credentials local, do not paste them into chat, and do not include
   them in logs or deliverables.
 
 ## Verification status
 
 The local Python adapter tests and mocked TypeScript routing tests pass. Two direct-Pi provider
-smoke tests accepted ~37K-token requests and completed the `read` tool call; they were not run
-through the RoutedPi extension or Harbor. The Google dashboard currently reports a rate-limit
-warning, OpenRouter's account-specific limits remain unverified, and all 15 Harbor runs are
-**not yet measured**. Do not start Google-dependent Harbor runs until Google's limit resets, and
-verify both providers' current quotas before benchmarking. See [RESULTS.md](RESULTS.md).
+smoke tests succeeded; they did not use RoutedPi or Harbor. Two Harbor Config B trials using direct
+Pi both received reward `0.000`. No Config A, Routed, or Best-after-fix Harbor result is recorded.
+`HELDOUT.md` is absent, so task membership is unverified. No pass-rate comparison or cost saving is
+established. See [RESULTS.md](RESULTS.md), [FAILURES.md](FAILURES.md), and [KNOWN_GAPS.md](KNOWN_GAPS.md).
