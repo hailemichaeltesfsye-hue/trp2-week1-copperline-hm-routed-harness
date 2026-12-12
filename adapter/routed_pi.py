@@ -149,6 +149,19 @@ class RoutedPi(Pi):
 
         await super().run(instruction, environment, context)
 
+    @override
+    async def exec_as_agent(
+        self,
+        environment: BaseEnvironment,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        extra = getattr(self, "_extra_env", None)
+        if extra:
+            existing = kwargs.get("env")
+            kwargs["env"] = {**extra, **(dict(existing) if existing else {})}
+        return await super().exec_as_agent(environment, *args, **kwargs)
+
     def _load_latest_cost_receipt(self) -> dict[str, Any] | None:
         traces_dir = self.logs_dir / "traces"
         if not traces_dir.is_dir():

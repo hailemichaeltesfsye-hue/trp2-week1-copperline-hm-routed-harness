@@ -110,7 +110,7 @@ function main() {
       outcome: null,
       status: "pending",
       evidenceSources: ["RESULTS.md", "traces/*.jsonl"],
-      mechanism: `Observed ${rateLimitSignals.length} HTTP 429 trace signals in 2-4 turn local traces and 0 exceptions in 2 sequential Harbor Config B trials (harborJobsOnDisk=${harborResultsCount}); multi-turn burst >= 12 RPM under RoutedPi pending.`,
+      mechanism: `Observed ${rateLimitSignals.length} HTTP 429 trace signals in 2-4 turn local traces and 0 HTTP 429 exceptions in 3 sequential Harbor Config B trials (harborJobsOnDisk=${harborResultsCount}); multi-turn RoutedPi burst >= 12 RPM pending.`,
     },
     {
       id: "P5",
@@ -119,7 +119,7 @@ function main() {
       status: "pending",
       evidenceSources: ["RESULTS.md", "FAILURES.md"],
       mechanism:
-        "Harbor Config B scored 0/2 (0.000) on 2 tasks; Config A and RoutedPi have 0 Harbor trials recorded.",
+        "Harbor Config B scored 0/3 (0.000, 0 exceptions) across nesquena, pyinfra, and olofk; Config A (16-36-40) and RoutedPi (17-09-09) exited pre-turn on 'No API key found for google.' before adapter/routed_pi.py exec_as_agent fix (rerun pending).",
     },
     {
       id: "P6",

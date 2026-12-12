@@ -63,6 +63,30 @@ class RoutedPiAdapterTests(unittest.TestCase):
             self.assertEqual(ctx.metadata["routed_pi_receipt"]["savingsPct"], 57.14)
             self.assertAlmostEqual(ctx.cost_usd or 0.0, 0.0012, places=6)
 
+    def test_exec_as_agent_forwards_extra_env(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = RoutedPi(logs_dir=Path(tmp), model_name="google/gemini-4-hydrogen")
+            agent._extra_env = {
+                "GEMINI_API_KEY": "g-test",
+                "OPENROUTER_API_KEY": "or-test",
+                "ROUTED_PI_TRACE_DIR": "/logs/agent/traces",
+            }
+            fake_env = object()
+            with patch(
+                "harbor.agents.installed.pi.Pi.exec_as_agent",
+                new=AsyncMock(return_value="ok"),
+            ) as mock_super:
+                asyncio.run(agent.exec_as_agent(fake_env, command="pi --print", env={"FOO": "bar"}))
+                mock_super.assert_awaited_once()
+                passed_env = mock_super.call_args.kwargs["env"]
+                self.assertEqual(passed_env["GEMINI_API_KEY"], "g-test")
+                self.assertEqual(passed_env["OPENROUTER_API_KEY"], "or-test")
+                self.assertEqual(passed_env["ROUTED_PI_TRACE_DIR"], "/logs/agent/traces")
+                self.assertEqual(passed_env["FOO"], "bar")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 # Decision Memo: Copperline HM Routed Pi Harness
 
-**Recommendation:** **Hold deployment behind `ROUTED_PI` evaluation gating — do not claim cost savings or solve-rate parity yet.**  
-Local TypeScript unit/integration tests and Python adapter tests pass, and `routing-policy.yaml` (`v1.1.0`) enforces floor locks (including during failover), cache-cost break-even gates, task budgets, and isolated sub-task routing. However, **only 2 Harbor trials have run** (both Config B direct-Pi on OpenRouter `:free`, both scoring **`0.000`**), and **0 Config A or `RoutedPi` Harbor runs** exist across the 5 assigned held-out tasks in `HELDOUT.md`. Repriced local trace estimates are mixed (`-77.2%` on an economy smoke trace vs `+357.86%` on a floor-locked premium smoke trace), and at `n = 5` the minimum detectable pass-rate drop is `~88.5 pp`, so live held-out Harbor runs must complete before any production rollout decision.
+**Recommendation:** **Hold deployment behind `ROUTED_PI` evaluation gating — do not claim cost savings or solve-rate parity until post-fix Harbor runs complete.**  
+Local TypeScript integration tests (`tests/test_routing_plugin.ts`) and Python adapter tests (`tests/test_routed_pi.py`) pass, and `routing-policy.yaml` (`v1.1.0`) enforces floor locks (including during failover), cache-cost break-even gates, task budgets, and isolated sub-task routing. Across the 5 tasks in `HELDOUT.md`, **Config B completed 3/5 at `0.000`** (`0` exceptions), while **Config A (`sigma67`) and `RoutedPi` (`pyinfra`, `17-09-09`) loaded Pi and `[ROUTED_PI_RECEIPT]` cleanly inside Docker but exited `1` pre-turn (`No API key found for google.`)** because Harbor `0.28.0`'s `Pi.run()` ignores `self._extra_env` for unresolved custom models. We fixed `adapter/routed_pi.py` (`exec_as_agent` env merge), and local trace telemetry remains mixed (`-77.2%` economy read vs `+357.86%` floor-locked premium; `n=5` `MDE = 88.5 pp`).
 
 ## What an Engineer Sees On Screen
 
