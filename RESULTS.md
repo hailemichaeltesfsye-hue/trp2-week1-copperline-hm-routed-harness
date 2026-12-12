@@ -32,7 +32,7 @@ The user reports that an earlier OpenRouter Activity snapshot showed `$0.00`, 53
 
 ## Configuration and held-out status
 
-Per the user's evaluation configuration review, Config A and Config B used the same model, so the required 3x price-gap pool rule was not met. The two saved Harbor job files independently confirm that the observed trials used the same OpenRouter `:free` model. The routing policy file describes a separate intended model pair; it does not prove that the benchmark configurations used distinct models.
+Both saved Harbor job configs name the same OpenRouter `:free` model, so the required 3x price-gap pool rule was not met. The routing policy file describes a separate intended model pair; it does not prove that the benchmark configurations used distinct models.
 
 | Configuration | Observed status |
 |---|---|

@@ -37,6 +37,7 @@ $env:DOCKER_HOST = 'npipe:////./pipe/dockerDesktopLinuxEngine'
 ```
 
 Run one sequential sample at a time. Replace the example task with an ID verified in the official held-out manifest.
+Config A and Best have not been run.
 
 Config A, direct Pi:
 

@@ -5,7 +5,7 @@
 - `HELDOUT.md` is not present in the repository. The two saved task IDs cannot be verified against the official held-out set.
 - The two observed Harbor trials are Config B only. Config A, Routed A+B, and Best-after-fix have no observed Harbor runs. No configuration was run across a verified full held-out list.
 - The unrun task IDs in the earlier results table (`copier-org__copier-2646`, `olofk__fusesoc-776_interface`, and `sigma67__ytmusicapi-909_interface`) are candidate IDs only, not verified held-out IDs. The first two observed task IDs also remain unverified as held-out.
-- Per the user's configuration review, Config A and Config B used the same model. The required 3x price-gap pool rule was not met. The two saved Harbor configs both name OpenRouter `nvidia/nemotron-3-ultra-550b-a55b:free`.
+- Both saved Harbor job configs name the same OpenRouter `:free` model, so the required 3x price-gap pool rule was not met.
 - Both observed trials received reward `0.000`. The available result summaries do not explain why. Cause not determined.
 - No A-versus-B pass-rate comparison, Routed comparison, or cost-savings claim is supported.
 - The frozen numerical forecasts in `PREDICTIONS.md` have not been scored or recalibrated from these trials.
