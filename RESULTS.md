@@ -1,8 +1,8 @@
 # Week 1 Final Results
 
-**Status:** Direct-Pi provider smoke tests passed, as recorded below; Harbor evaluations have not
-been run. No Harbor benchmark token counts, actual spend, reference spend, or switch counts are
-claimed here.
+**Status:** Direct-Pi provider smoke tests passed, and one Harbor Config B evaluation completed
+with reward 0.000. The remaining Harbor matrix is incomplete; no Harbor actual spend, reference
+spend, or routed switch counts are claimed unless explicitly recorded below.
 
 The local adapter and mocked extension tests are not benchmark results and do not count as evidence
 for provider availability or `$0` live spend.
@@ -44,10 +44,11 @@ confirm the project associated with the local key before Google-dependent runs.
 
 ## Held-out Harbor tasks
 
-No held-out task runs have been completed. Before starting, verify that Google no longer reports a
-rate-limit error and check OpenRouter's account-specific free-model limits. Then run Config A,
-Config B, and Routed sequentially with `-n 1`; record real results in the corresponding cells and
-do not infer them from smoke tests or unit tests.
+One held-out Config B run has completed for the first task, with reward 0.000 (see details below).
+Before starting more runs, verify the Google project associated with the local key and its current
+quota, and check OpenRouter's account-specific free-model limits. Run trials sequentially with
+`-n 1`; record real results in the corresponding cells and do not infer them from smoke tests or
+unit tests.
 
 | Held-out task | Config A: Google only | Config B: OpenRouter only | Routed A+B |
 |---|---|---|---|
