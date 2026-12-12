@@ -28,7 +28,7 @@ The saved Harbor job configurations identify both trials as direct Pi with OpenR
 
 The recorded zero input-token count for the second run is a Harbor counter, not evidence that the provider processed no tokens. Harbor did not provide a per-run cost for either trial.
 
-The user reports that OpenRouter Activity at 1:01 PM EAT remained at `$0.00`, 53 requests, and 3.46M tokens, with a 92.7 percent cache-hit rate, unchanged from the earlier check. OpenRouter Credits showed `$0.00`, 0 transactions, and no payment method. These are aggregate account observations, not per-run cost receipts.
+The user reports that an earlier OpenRouter Activity snapshot showed `$0.00`, 53 requests, 3.46M tokens, and a 92.7 percent cache-hit rate. At 1:01 PM EAT, spend, request count, and token total were unchanged. OpenRouter Credits showed `$0.00`, 0 transactions, and no payment method. These are aggregate account observations, not per-run cost receipts.
 
 ## Configuration and held-out status
 

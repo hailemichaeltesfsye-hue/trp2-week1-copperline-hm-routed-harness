@@ -15,7 +15,7 @@
 ## Provider and billing evidence
 
 - Gemini Free tier was shown with 5 RPM and 20 RPD. The Google project associated with the local API key was not confirmed. Google AI Studio showed Free tier and no billing setup.
-- OpenRouter Activity showed `$0.00` aggregate spend, 53 requests, 3.46M tokens, and a 92.7 percent cache-hit rate at the reported check. OpenRouter Credits showed `$0.00`, 0 transactions, and no payment method. This is account-level evidence, not per-run attribution.
+- An earlier OpenRouter Activity snapshot showed `$0.00` aggregate spend, 53 requests, 3.46M tokens, and a 92.7 percent cache-hit rate. At 1:01 PM EAT, spend, request count, and token total were unchanged. OpenRouter Credits showed `$0.00`, 0 transactions, and no payment method. This is account-level evidence, not per-run attribution.
 - The remaining daily request quota for OpenRouter's `:free` model is unknown and was not shown on the dashboard.
 - Both Harbor summaries report `cost_usd: null`. The second Harbor summary stores 0 input, cache, and output tokens. These fields do not establish per-run billing or actual provider token use.
 - Pi cost fields are estimates or provider usage telemetry, not billing records. Google Pi list-price estimates are positive while the user-reported Google billed amount is `$0`.
